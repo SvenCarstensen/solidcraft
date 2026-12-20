@@ -316,17 +316,45 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 }
 
 /// A constant fillet of `edges` at `radius`; where that is too large, each edge it doesn't fit
-/// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
-/// edge (in `edges`' order; None where the radius is constant).
+/// on alone gets a [`taper`], and the rest the constant radius. An unsupported overflow trim on
+/// one edge also gets a taper if one end closes to a point and even its square end has too
+/// little room. The result and the taper of each edge (in `edges`' order; None where the radius
+/// is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
-    let why = match crate::fillet(body, edges, radius) {
-        Err(KernelError::TooLarge(why)) => why,
-        other => return other.map(|b| (b, vec![None; edges.len()])),
+    let refusal = match crate::fillet(body, edges, radius) {
+        Ok(b) => return Ok((b, vec![None; edges.len()])),
+        Err(e @ KernelError::TooLarge(_)) => e,
+        Err(e) => {
+            let code = crate::failure::code_for(&e);
+            // Solidcore's stable code for Unsupported. It reaches the wrapper as status 1001
+            // when the crease trim cannot build the overflowing round.
+            const UNSUPPORTED: u16 = 5;
+            let overflow = e.wrapper_status() == Some(1001)
+                && code.as_ref().is_some_and(|c| {
+                    c.kind == UNSUPPORTED && c.call == "blend" && c.operation == "blend::fillet_executive::session::trim_at_creases"
+                });
+            let fits_taper = match edges {
+                [edge] if overflow => match pointed_overflow(body, *edge, radius) {
+                    Ok(fits) => fits,
+                    Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => return Err(e),
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !fits_taper {
+                return Err(crate::failure::with_code(e, code));
+            }
+            e
+        }
     };
     let mut tapers = vec![None; edges.len()];
     let mut constant = Vec::new();
     for (p, slot) in edges.iter().zip(tapers.iter_mut()) {
+        if edges.len() == 1 {
+            *slot = Some(taper(body, *p, radius)?);
+            continue;
+        }
         match crate::fillet(body, &[*p], radius) {
             Ok(_) => constant.push(*p),
             Err(KernelError::TooLarge(_)) => *slot = Some(taper(body, *p, radius)?),
@@ -335,7 +363,7 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
     }
     // Each edge fits alone but not together: nothing to taper.
     if tapers.iter().all(Option::is_none) {
-        return Err(KernelError::TooLarge(why));
+        return Err(refusal);
     }
     // Each step's result carries its history over `[body]`.
     let counts = crate::record::counts(&[body]);
@@ -349,6 +377,30 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
         cur = crate::record::after(crate::fillet(&cur, &constant, radius)?, &cur, &counts);
     }
     Ok((cur, tapers))
+}
+
+/// Whether the constant round extends past even the square end of a support band whose other
+/// end closes to a point. Use the certified upper bound, since this decides to change the radius.
+fn pointed_overflow(body: &Body, at: Vec3, radius: f64) -> Result<bool> {
+    use solidcore_ops::blend::{EndRoom, band_room};
+
+    guard("checking room for a tapered fillet", || {
+        let picked = crate::blend_edges(body, &[at])?;
+        let [edge] = picked.as_slice() else { return Ok(false) };
+        let Some([start, _]) = body.topology().edge_vertices(*edge) else { return Ok(false) };
+        let form = body.ops_body_result("checking room for a tapered fillet", || unsupported("a taper needs a B-rep"))?;
+        // The room query indexes the kernel lists directly. A reordered or split record
+        // cannot use its edge and vertex indices for this proof.
+        if form.1 != form.0.own_order() {
+            return Ok(false);
+        }
+        let room = crate::watch::under_stop(|| band_room(&form.0, *edge, start as usize, &[]))
+            .map_err(|e| crate::body::ops_failure("checking room for a tapered fillet", e))?;
+        Ok(match (room.at_start, room.at_end) {
+            (EndRoom::Square(room), EndRoom::ClosesToPoint) | (EndRoom::ClosesToPoint, EndRoom::Square(room)) => radius > room.upper,
+            _ => false,
+        })
+    })
 }
 
 /// Chord-length fillet: each edge rounded so that the blend is `chord` wide across, from contact
@@ -726,6 +778,30 @@ mod tests {
         let v = fine_volume(&f);
         assert!(rel(v, 6000.0 - removed(&law, 40.0)) < 1e-4, "{v} vs {}", 6000.0 - removed(&law, 40.0));
         assert!(f.validity().is_empty(), "{:?}", f.validity());
+    }
+
+    /// The wedge beside a wall. The narrower radius already builds, whereas the requested
+    /// 16 mm runs past the 15 mm front even at the wide end and tapers to zero at the tip.
+    #[test]
+    fn tapered_fit_at_a_point_beside_a_wall() {
+        let plate = prism(&[(0.0, 0.0), (40.0, 0.0), (0.0, 20.0)], 15.0);
+        let wall = prism_between(&[(40.0, 0.0), (0.0, 20.0), (0.0, 30.0), (40.0, 30.0)], -15.0, 30.0);
+        let body = crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let at = Vec3::new(20.0, 0.0, 15.0);
+        assert_eq!(fillet_tapered(&body, &[at], 15.0).unwrap().1, vec![None]);
+
+        assert!(crate::fillet(&body, &[at], 16.0).is_err());
+        let (made, tapers) = fillet_tapered(&body, &[at], 16.0).unwrap();
+        let t = tapers.into_iter().flatten().next().unwrap();
+        let law = if t.start.x == 0.0 { t.spline } else { t.spline.reversed() };
+        assert_eq!(law.eval(1.0), 0.0);
+        assert!((law.eval(0.0) - 13.5).abs() < 1e-9);
+        // The wall contributes 20 × 40 × 45 and the plate 20 × 40 × 15 / 2. The taper stays
+        // inside the plate, removing the corner outside the envelope of its balls.
+        let want = removed(&law, 40.0);
+        let actual = 42000.0 - measure(&made).unwrap().volume;
+        assert!(rel(actual, want) < 1e-4, "{actual} vs {want}");
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
     }
 
     /// A radius spline given directly: a cubic with its control radii pulling the radius up in

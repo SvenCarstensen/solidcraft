@@ -1,0 +1,1 @@
+blend: a single-edge taper builds to a point where the constant round fails its overflow trim and exceeds the certified room at the square end
