@@ -1,0 +1,1 @@
+split: trace transverse intersections to a single shallow spline crease before crossing it

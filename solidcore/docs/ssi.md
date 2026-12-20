@@ -400,15 +400,14 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
-- **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
-  degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
-  parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a
-  rounding error before the line. Where it stalls within the parameter zero of such a line and
-  heads for it, its last point is put on the line, and the trace goes on from the same point
-  evaluated from the other side, at the same curve parameter (`corner_at_stall`, `p3.rs`): one
-  curve with a corner instead of two curves. The first step after the corner gets the "already
-  traced" tests of a trace's first step: where an earlier trace came from the other side and
-  ended at the line, the trace ends at the corner instead of tracing that curve again. A trace
+- **A corner where the trace stalls.** At a `C0` knot line where a first derivative jumps (a
+  degree-1 profile's corner, a degree-1 surface's crease), the trace can stall a rounding error
+  before the line when steps past it are solved from the wrong side. Where it stalls within
+  the parameter zero of such a line and heads for it, its last point is put on the line. The
+  trace goes on from the same point evaluated from the other side, at the same curve parameter,
+  so one curve contains the corner (`corner_at_stall`, `p3.rs`). The first step after the corner
+  gets the "already traced" tests of a trace's first step. If an earlier trace reached the line
+  from the other side, the current trace ends at the corner. A trace
   that stops right after the turn, for this or any other reason, ends on the line without the
   corner. The stall path uses the lines `KnotLines::of_trace`
   gives: a B-spline surface's own, and an extrusion's or a revolution's profile's (only the
@@ -425,6 +424,10 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   line's iso-curve with the other surface. When the one-sided unit normals on each surface
   agree to the kernel's numerical zero, the trace tests the arriving span at that point.
   The next span starts at the same point with the derivatives from the departing side.
+  The same construction handles a transverse crossing of a single shallow crease between
+  distinct surfaces. `KnotLines::settle` requires the crease's one-sided surface normals to agree
+  within one degree. The UV tangent on each side must point across the knot in the trace
+  direction, and the two 3D tangents must have a positive dot product.
 - **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
   domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is

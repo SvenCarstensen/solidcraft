@@ -1790,10 +1790,9 @@ impl SurfaceIntersector<'_> {
         self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
     }
 
-    /// Where a crossing step traverses a smooth C0 line, solve on the line itself. The
-    /// curve in space is smooth but its UV tangent changes with the surface derivatives.
-    /// One Hermite span across the line makes that change over a small, finite distance,
-    /// producing a false curvature spike. Each span must use its own side of the line.
+    /// Where a crossing step traverses a smooth C0 line or one shallow crease, solve on
+    /// the line itself. One Hermite span would smooth the tangent change over a small,
+    /// finite distance, producing a false curvature spike. Each span uses its own side.
     fn crossing_at_smooth_knot(
         &mut self,
         k: &Kernel,
@@ -1952,15 +1951,24 @@ impl SurfaceIntersector<'_> {
         let Some(mut departing) = evaluate(&arriving, departing_sides)? else {
             return Ok(None);
         };
-        // A shared station models a change of parametrization with the same tangent
-        // plane. Even a shallow geometric crease changes the intersection in space.
         let same_tangent_planes = surfaces.into_iter().all(|s| {
             let a = arriving.srf_eval_matrix(s)[2][2];
             let b = departing.srf_eval_matrix(s)[2][2];
             a.dot(b) > 0.0 && a.cross(b).length() <= EFF_ZERO
         });
         if !same_tangent_planes {
-            return Ok(None);
+            // At a shallow crease, the two transverse spans can share a station
+            // with distinct space tangents. Use it only across one knot line:
+            // simultaneous creases can have additional branches through the station.
+            let crossed_lines: usize = arriving_sides
+                .into_iter()
+                .zip(departing_sides)
+                .map(|((u0, v0), (u1, v1))| usize::from(u0 != u1) + usize::from(v0 != v1))
+                .sum();
+            let goes_forward = arriving.crv_deriv().dot(departing.crv_deriv()) > 0.0;
+            if crossed_lines != 1 || !goes_forward {
+                return Ok(None);
+            }
         }
         let gap = |p: &TsectPnt| {
             p.srf_pos(SrfIndex::First)
@@ -4056,6 +4064,86 @@ mod tests {
     #[test]
     fn a_crossing_step_lands_on_a_smooth_surface_knot() {
         trace_across_a_smooth_surface_knot(None);
+    }
+
+    #[test]
+    fn a_transverse_crossing_uses_both_tangents_at_a_shallow_crease() {
+        let rise = 0.005;
+        let (arriving, departing) =
+            trace_across_a_surface_crease(rise, false).expect("one transverse crease");
+        let station = Vec3::new(0.25, 0.25, 0.0);
+        assert!(arriving.crv_pos().distance(station) <= EFF_ZERO);
+        assert_eq!(departing.crv_pos(), arriving.crv_pos());
+        assert!(departing.corner);
+        let before = Vec3::new(1.0, 1.0, 0.0)
+            .unitize()
+            .expect("arriving direction");
+        let after = Vec3::new(1.0, 1.0, rise / 0.75)
+            .unitize()
+            .expect("departing direction");
+        assert!(arriving.crv_deriv().distance(before) <= EFF_ZERO);
+        assert!(departing.crv_deriv().distance(after) <= EFF_ZERO);
+    }
+
+    #[test]
+    fn a_steep_crease_and_a_self_intersection_keep_their_trace_paths() {
+        assert!(trace_across_a_surface_crease(0.5, false).is_none());
+        assert!(trace_across_a_surface_crease(0.005, true).is_none());
+    }
+
+    fn trace_across_a_surface_crease(
+        rise: f64,
+        self_intersection: bool,
+    ) -> Option<(TsectPnt, TsectPnt)> {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        // The two spans of the net meet along y = 1/4. The diagonal cutter
+        // leaves that line with slope rise / (1 - 1/4) in x and y.
+        let k = Kernel::default();
+        let net = [0.0, 1.0].map(|x| {
+            [(0.0, 0.0), (0.25, 0.0), (1.0, rise)]
+                .map(|(y, z)| CPoint::new(x, y, z, NOW))
+                .to_vec()
+        });
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                1,
+                3,
+                4,
+                &net,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .expect("surface"),
+        );
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        let cutter = plane([0.0, 0.0, -0.5], [diagonal, diagonal, 0.0], [0.0, 0.0, 1.0]);
+        let mut si = intersector(&k, &surface, &cutter);
+        si.this_approx_tol_3d = 1e-5;
+        si.doing_self_intersection = self_intersection;
+        let mut direction = TsectPnt::new();
+        direction.curve_pv[1] = Vec3::new(1.0, 1.0, 0.0);
+        let mut start = TsectPnt::new();
+        si.compute_point_values(
+            &k,
+            [Point2::new(0.2, 0.4), Point2::new(0.2 / diagonal, 0.5)],
+            &mut start,
+            Some(&direction),
+            None,
+        )
+        .expect("start");
+        si.crossing_at_smooth_knot(
+            &k,
+            &start,
+            [
+                Point2::new(0.4, 0.6),
+                Point2::new(0.4 / diagonal, 0.5 + 0.2 * rise),
+            ],
+        )
+        .expect("crossing step")
     }
 
     #[test]
