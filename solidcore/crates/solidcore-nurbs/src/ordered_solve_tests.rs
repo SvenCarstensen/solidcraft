@@ -87,3 +87,32 @@ fn a_band_that_is_not_definite_is_refused_over_threads_as_alone() {
         );
     }
 }
+
+#[test]
+fn a_shared_band_polls_only_when_there_is_factor_work() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (n, bw) = (203usize, 37usize);
+    let blocks = n.div_ceil(BLOCK);
+    let reach = bw.div_ceil(BLOCK);
+    let expected = 1 + (0..blocks).map(|b| b.min(reach) + 1).sum::<usize>();
+    let matrix = band(n, bw, 7);
+    for copies in [1, 4] {
+        let polls = AtomicUsize::new(0);
+        let stopped = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        assert!(matrix
+            .clone()
+            .factor_shared_until(copies, &stopped)
+            .unwrap()
+            .is_some());
+        assert_eq!(polls.load(Ordering::Relaxed), expected);
+        let stopped = || polls.fetch_add(1, Ordering::Relaxed) >= expected + 2;
+        assert!(matrix
+            .clone()
+            .factor_shared_until(copies, &stopped)
+            .unwrap()
+            .is_none());
+    }
+}

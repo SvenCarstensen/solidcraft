@@ -143,23 +143,40 @@ impl Band {
     /// and subtracts the preceding rows in their original order.
     ///
     /// A band with [`SHARED_WORK`] or more work is factored over threads
-    /// ([`Band::factor_shared`]), to the same bits.
+    /// ([`Band::factor_shared_until`]), to the same bits.
     pub fn factor_rows(self) -> Result<Band> {
+        self.factor_rows_until(&|| false)?
+            .ok_or(LinearSolveFailure::InvalidShape)
+    }
+
+    /// Factor the band with the same arithmetic as [`Self::factor_rows`].
+    /// Returns `None` if `stopped` signals cancellation; no partial factor is returned.
+    pub fn factor_rows_until(self, stopped: &(dyn Fn() -> bool + Sync)) -> Result<Option<Band>> {
         let copies = solidcore_par::threads().min(MAX_SHARED_COPIES);
         let work = self.n.saturating_mul(self.bw).saturating_mul(self.bw);
         if copies > 1 && work >= SHARED_WORK {
-            return self.factor_shared(copies);
+            return self.factor_shared_until(copies, stopped);
         }
-        self.factor_alone()
+        self.factor_alone_until(stopped)
     }
 
     /// [`Band::factor_rows`] on the calling thread: each row's square root
     /// taken, then the row subtracted from every later row it reaches.
-    fn factor_alone(mut self) -> Result<Band> {
+    #[cfg(test)]
+    fn factor_alone(self) -> Result<Band> {
+        self.factor_alone_until(&|| false)?
+            .ok_or(LinearSolveFailure::InvalidShape)
+    }
+
+    fn factor_alone_until(mut self, stopped: &dyn Fn() -> bool) -> Result<Option<Band>> {
         let (n, bw) = (self.n, self.bw);
         let w = bw + 1;
         let mut row = filled(w, 0.0)?;
         for r in 0..n {
+            // Poll every 32 factor rows.
+            if r.trailing_zeros() >= 5 && stopped() {
+                return Ok(None);
+            }
             let Some(here) = self.a.get_mut(r * w..r * w + w) else {
                 return refuse(LinearSolveFailure::InvalidShape);
             };
@@ -190,18 +207,28 @@ impl Band {
                 }
             }
         }
-        Ok(self)
+        Ok((!stopped()).then_some(self))
     }
 
-    /// [`Band::factor_alone`] over up to `copies` threads ([`solidcore_par::run`]), to the
+    /// The serial factorisation over up to `copies` threads ([`solidcore_par::run`]), to the
     /// same bits: the rows are taken in blocks of [`BLOCK`], and each block, once every
     /// earlier block is factored and subtracted from it, is factored as
-    /// [`Band::factor_alone`] factors its rows. An entry is changed by the same
+    /// [`Band::factor_alone_until`] factors its rows. An entry is changed by the same
     /// subtractions in the same order (the earlier rows' in row order, then its row's
     /// division), whichever thread makes them; threads only change different blocks at
     /// once. Each thread takes whatever block can go on next, the lowest first, so the
     /// factor is made however many of the copies run at once (one copy makes it all).
-    fn factor_shared(mut self, copies: usize) -> Result<Band> {
+    #[cfg(test)]
+    fn factor_shared(self, copies: usize) -> Result<Band> {
+        self.factor_shared_until(copies, &|| false)?
+            .ok_or(LinearSolveFailure::InvalidShape)
+    }
+
+    fn factor_shared_until(
+        mut self,
+        copies: usize,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Band>> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{PoisonError, RwLock};
         let (n, bw) = (self.n, self.bw);
@@ -220,12 +247,24 @@ impl Band {
         let factored: Vec<AtomicBool> = (0..blocks).map(|_| AtomicBool::new(false)).collect();
         let front = AtomicUsize::new(0);
         let singular = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        let should_stop = || {
+            if cancelled.load(Ordering::Relaxed) || stopped() {
+                cancelled.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
         let done = |b: usize| factored.get(b).is_some_and(|f| f.load(Ordering::Acquire));
         let take = |_copy: usize| {
             let mut idle = 0u32;
             loop {
                 let first = front.load(Ordering::Acquire);
-                if first >= blocks || singular.load(Ordering::Relaxed) {
+                if first >= blocks
+                    || singular.load(Ordering::Relaxed)
+                    || cancelled.load(Ordering::Relaxed)
+                {
                     return;
                 }
                 let mut moved = false;
@@ -241,6 +280,9 @@ impl Band {
                     while cell.applied < b && done(cell.applied) {
                         let p = cell.applied;
                         if p + reach >= b {
+                            if should_stop() {
+                                return;
+                            }
                             let Some(panel) = cells.get(p) else { return };
                             let panel = panel.read().unwrap_or_else(PoisonError::into_inner);
                             subtract_block(panel.rows, p * BLOCK, cell.rows, b * BLOCK, n, bw);
@@ -249,6 +291,11 @@ impl Band {
                         moved = true;
                     }
                     if cell.applied == b {
+                        // Poll before doing factor work, so an idle worker never spends
+                        // cancellation polls while another worker holds its panel.
+                        if should_stop() {
+                            return;
+                        }
                         if factor_block(cell.rows, b * BLOCK, n, bw).is_err() {
                             singular.store(true, Ordering::Relaxed);
                             return;
@@ -276,23 +323,40 @@ impl Band {
         };
         let finished = solidcore_par::run("solidcore-band", copies.min(blocks), &take);
         drop(cells);
+        if should_stop() {
+            return Ok(None);
+        }
         if singular.load(Ordering::Relaxed) {
             return refuse(LinearSolveFailure::FitSingular);
         }
         if finished.iter().any(|f| !f) || front.load(Ordering::Acquire) < blocks {
             return refuse(LinearSolveFailure::InvalidShape);
         }
-        Ok(self)
+        Ok(Some(self))
     }
 
     /// Solve `Uᵀ·U·x = b` with a factor from [`Band::factor_rows`].
-    pub fn substitute(&self, mut b: Vec<f64>) -> Result<Vec<f64>> {
+    pub fn substitute(&self, b: Vec<f64>) -> Result<Vec<f64>> {
+        self.substitute_until(b, &|| false)?
+            .ok_or(LinearSolveFailure::InvalidShape)
+    }
+
+    /// Substitute with the same arithmetic as [`Self::substitute`]. Returns `None`
+    /// if `stopped` signals cancellation.
+    pub fn substitute_until(
+        &self,
+        mut b: Vec<f64>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f64>>> {
         let (n, bw) = (self.n, self.bw);
         if b.len() != n {
             return refuse(LinearSolveFailure::InvalidShape);
         }
         // Uᵀ·y = b, then U·x = y.
         for r in 0..n {
+            if r.trailing_zeros() >= 6 && stopped() {
+                return Ok(None);
+            }
             let mut v = b.get(r).copied().unwrap_or(0.0);
             for k in r.saturating_sub(bw)..r {
                 v -= self.get(k, r) * b.get(k).copied().unwrap_or(0.0);
@@ -302,6 +366,9 @@ impl Band {
             }
         }
         for r in (0..n).rev() {
+            if r.trailing_zeros() >= 6 && stopped() {
+                return Ok(None);
+            }
             let mut v = b.get(r).copied().unwrap_or(0.0);
             for s in r + 1..(r + bw + 1).min(n) {
                 v -= self.get(r, s) * b.get(s).copied().unwrap_or(0.0);
@@ -313,11 +380,11 @@ impl Band {
         if b.iter().any(|x| !x.is_finite()) {
             return refuse(LinearSolveFailure::FitNonFinite);
         }
-        Ok(b)
+        Ok((!stopped()).then_some(b))
     }
 }
 
-/// Rows in a block of [`Band::factor_shared`]: small, so that the next block is
+/// Rows in a block of [`Band::factor_shared_until`]: small, so that the next block is
 /// factored soon after the one before it (the threads wait on that chain).
 const BLOCK: usize = 8;
 
@@ -326,11 +393,11 @@ const BLOCK: usize = 8;
 /// 200) and up; below it, starting the threads costs about what they save.
 const SHARED_WORK: usize = 1 << 27;
 
-/// Most threads [`Band::factor_shared`] takes: past this many, they mostly wait for the
+/// Most threads [`Band::factor_shared_until`] takes: past this many, they mostly wait for the
 /// chain of blocks.
 const MAX_SHARED_COPIES: usize = 16;
 
-/// A block of [`Band::factor_shared`]: its rows, and how many blocks before it have been
+/// A block of [`Band::factor_shared_until`]: its rows, and how many blocks before it have been
 /// subtracted from them.
 struct Cell<'a> {
     rows: &'a mut [f64],
@@ -338,7 +405,7 @@ struct Cell<'a> {
 }
 
 /// Subtract the factored rows `panel` (rows from `p0`) from the rows `rows` (from `b0`,
-/// after the panel's), each panel row in order as [`Band::factor_alone`] subtracts it.
+/// after the panel's), each panel row in order as [`Band::factor_alone_until`] subtracts it.
 fn subtract_block(panel: &[f64], p0: usize, rows: &mut [f64], b0: usize, n: usize, bw: usize) {
     let w = bw + 1;
     let held = rows.len() / w;
@@ -364,7 +431,7 @@ fn subtract_block(panel: &[f64], p0: usize, rows: &mut [f64], b0: usize, n: usiz
 }
 
 /// Factor the block `rows` (rows from `r0`), every earlier block already subtracted from
-/// it, as [`Band::factor_alone`] factors those rows: each row's square root taken, then the
+/// it, as [`Band::factor_alone_until`] factors those rows: each row's square root taken, then the
 /// row subtracted from the later rows of the block it reaches.
 fn factor_block(rows: &mut [f64], r0: usize, n: usize, bw: usize) -> Result<()> {
     let w = bw + 1;

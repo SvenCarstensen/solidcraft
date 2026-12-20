@@ -55,6 +55,7 @@ use crate::fill_solve::Band;
 use crate::prelude::*;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::corner_height::{self, Chart, HalfSpace, MIN_HEIGHT_COS, TrimCurve};
 
 /// Most spans of the height field across the box's longer side.
 pub const MAX_MATCHED_SPANS: usize = 128;
@@ -71,10 +72,6 @@ pub const FADE_SHARE: f64 = 0.15;
 /// keeps it under the plane but where it passes from a round's curvature to the plane's, and
 /// costs the loop little (2e-5 mm, 0.025° and 4e-4 per mm there).
 const FAIRNESS: f64 = 1e3 * SMOOTHNESS;
-/// A face beside the loop whose normal is closer than this cosine to square with the plane's
-/// stands along the plane's normal: the height field cannot be tangent to it.
-const MIN_NORMAL_COS: f64 = 0.05;
-
 /// When the stock weights refuse a loop, its search runs once more with the curvature rows
 /// weighed this much harder ([`FAIRNESS`] and the position and tangent rows unchanged): the
 /// fairness energy gives way on the curvature across the loop, so a fill the stock weights miss
@@ -122,6 +119,35 @@ pub fn fill_matched(
     stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
     spec: &MatchedSpec,
 ) -> SplineResult<MatchedFill> {
+    fit_matched(sides, stations, spec, None, &|| false)
+}
+
+/// Fit a set-back corner in the given supporting half-spaces. The projected trim
+/// factory uses the same pcurves that will bound the returned height field.
+pub fn fill_matched_bounded(
+    sides: usize,
+    stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
+    spec: &MatchedSpec,
+    planes: &[HalfSpace],
+    trim: &mut dyn FnMut(&Chart) -> SplineResult<Vec<TrimCurve>>,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> SplineResult<MatchedFill> {
+    let limits = (!planes.is_empty()).then_some(FitBounds { planes, trim });
+    fit_matched(sides, stations, spec, limits, stopped)
+}
+
+struct FitBounds<'a> {
+    planes: &'a [HalfSpace],
+    trim: &'a mut dyn FnMut(&Chart) -> SplineResult<Vec<TrimCurve>>,
+}
+
+fn fit_matched(
+    sides: usize,
+    stations: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Station>, String>,
+    spec: &MatchedSpec,
+    mut limits: Option<FitBounds<'_>>,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> SplineResult<MatchedFill> {
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
     }
@@ -132,7 +158,10 @@ pub fn fill_matched(
     let mut sample = |ts: &[f64]| -> SplineResult<Vec<Vec<Station>>> {
         (0..sides)
             .map(|k| {
-                let got = stations(k, ts).map_err(SplineError::Invalid)?;
+                check_stop(stopped)?;
+                let got = stations(k, ts);
+                check_stop(stopped)?;
+                let got = got.map_err(SplineError::Invalid)?;
                 if got.len() == ts.len() && got.iter().all(finite_station) {
                     Ok(got)
                 } else {
@@ -161,7 +190,7 @@ pub fn fill_matched(
                     all.push((*b, false));
                 }
             }
-            match fit_round(&all, spec, level, bias)? {
+            match fit_round(&all, spec, level, bias, limits.as_mut(), stopped)? {
                 Round::Done(fill) => return Ok(*fill),
                 Round::Denser(s, at) => {
                     best = best.min(s);
@@ -189,6 +218,10 @@ pub fn fill_matched(
         best.curvature,
         spec.curvature_tol
     )))
+}
+
+fn check_stop(stopped: &dyn Fn() -> bool) -> SplineResult<()> {
+    if stopped() { Err(SplineError::Cancelled) } else { Ok(()) }
 }
 
 fn finite_station(s: &Station) -> bool {
@@ -282,7 +315,7 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame) -> SplineResult<Vec<Row>> {
             let side = if normal.dot(f.n) >= 0.0 { 1.0 } else { -1.0 };
             let nn = normal * side;
             let c = nn.dot(f.n);
-            if !(c > MIN_NORMAL_COS) {
+            if !(c > MIN_HEIGHT_COS) {
                 return Err(SplineError::Unsupported("filling a loop beside a face that stands along the fill's normal".into()));
             }
             gradient = Some(([-nn.dot(f.x) / c, -nn.dot(f.y) / c], nn));
@@ -331,7 +364,8 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f64>> {
+fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64, stopped: &(dyn Fn() -> bool + Sync)) -> SplineResult<(Band, Vec<f64>)> {
+    check_stop(stopped)?;
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -349,6 +383,9 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f6
     };
     let mut fitted = 0usize;
     for row in rows.iter().filter(|r| r.fitted) {
+        if fitted.trailing_zeros() >= 6 {
+            check_stop(stopped)?;
+        }
         let basis = |r: [usize; 2]| -> SplineResult<(usize, [f64; 4], usize, [f64; 4])> {
             let (Some((i0, bu)), Some((j0, bv))) = (grid.basis_derivative(0, row.q[0], r[0]), grid.basis_derivative(1, row.q[1], r[1])) else {
                 return invalid("a loop point is off the grid");
@@ -398,15 +435,20 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64, bias: f64) -> SplineResult<Vec<f6
     }
     let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
     grid.add_energy(&mut band, lambda);
-    band.solve(rhs).map_err(Into::into)
+    let factor = band.factor_rows_until(stopped)?.ok_or(SplineError::Cancelled)?;
+    let heights = factor.substitute_until(rhs, stopped)?.ok_or(SplineError::Cancelled)?;
+    Ok((factor, heights))
 }
 
 /// What a fitted grid achieves at the rows: the deviation from the loop, the normal's angle to
 /// the neighbours' (held stations, all), the curvature mismatch (held stations, all).
-fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> SplineResult<[f64; 5]> {
+fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame, stopped: &dyn Fn() -> bool) -> SplineResult<[f64; 5]> {
     let reach = FADE_SHARE;
     let (mut dev, mut ang, mut ang_all, mut cur, mut cur_all) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
+        if i.trailing_zeros() >= 6 {
+            check_stop(stopped)?;
+        }
         let Some([h, hu, hv, huu, huv, hvv]) = derivatives(grid, heights, row.q) else { return invalid("the fit is not finite") };
         dev = dev.max((h - row.h).abs());
         if row.corner {
@@ -439,7 +481,15 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
 
 /// One round: the grids from `level` up, on these stations, the curvature rows weighed `bias`
 /// times their stock weight.
-fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, bias: f64) -> SplineResult<Round> {
+fn fit_round(
+    all: &[(Station, bool)],
+    spec: &MatchedSpec,
+    level: usize,
+    bias: f64,
+    mut limits: Option<&mut FitBounds<'_>>,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> SplineResult<Round> {
+    check_stop(stopped)?;
     let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
     let frame = loop_frame(&fitted)?;
     let points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
@@ -476,6 +526,7 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, bias: f6
     let mut best = Shortfall::default();
     let mut level = level;
     while level <= MAX_MATCHED_SPANS {
+        check_stop(stopped)?;
         let spans = [0, 1].map(|d| ((extent[d] / longer * level as f64).ceil() as usize).clamp(1, level));
         let holds = (0..2).all(|d| extent[d] / spans[d] as f64 >= 2.0 * step[d]);
         if !holds && level > MIN_SPANS {
@@ -483,11 +534,31 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, bias: f6
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let heights = solve(&grid, &rows, cell, bias)?;
-        let [dev, ang, ang_all, cur, cur_all] = achieved(&grid, &heights, &rows, &frame)?;
+        let (factor, mut heights) = solve(&grid, &rows, cell, bias, stopped)?;
+        let mut errors = achieved(&grid, &heights, &rows, &frame, stopped)?;
+        let acceptable = |[dev, ang, _, cur, _]: [f64; 5]| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds;
+        if acceptable(errors)
+            && let Some(limits) = limits.as_mut()
+        {
+            let chart = Chart { origin: frame.o, axes: [frame.x, frame.y], normal: frame.n };
+            let trim = (limits.trim)(&chart)?;
+            let [u, v] = &grid.knots;
+            let height_room = spec.tol - errors[0];
+            let mut seam_check = |candidate: &[f64]| {
+                errors = achieved(&grid, candidate, &rows, &frame, stopped)?;
+                Ok(acceptable(errors))
+            };
+            let fitted =
+                corner_height::fit(&factor, &heights, [u, v], &chart, &trim, limits.planes, spec.tol, height_room, &mut seam_check, stopped)?;
+            if let Some(fitted) = fitted {
+                heights = fitted;
+            }
+        }
+        let [dev, ang, ang_all, cur, cur_all] = errors;
         let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
         best = best.min(s);
-        if dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds {
+        if acceptable(errors) {
+            check_stop(stopped)?;
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,

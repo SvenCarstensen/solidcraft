@@ -1,0 +1,1 @@
+blend: keep curvature-matched setback corners inside their supporting planes

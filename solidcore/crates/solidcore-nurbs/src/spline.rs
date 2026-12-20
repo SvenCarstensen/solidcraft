@@ -43,6 +43,8 @@ pub const MAX_SURFACE_POINTS: usize = 1 << 20;
 /// Why a spline could not be built or used.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SplineError {
+    #[error("the spline operation was stopped")]
+    Cancelled,
     #[error("invalid spline: {0}")]
     Invalid(String),
     #[error("not supported yet: {0}")]

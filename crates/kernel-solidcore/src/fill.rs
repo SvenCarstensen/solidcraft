@@ -15,6 +15,7 @@
 //! (`solidcraft_geom::linkage`).
 
 use cad_geom::det::DetMath;
+use solidcore_nurbs::corner_height::{self, Chart, MAX_TRIM_CONTROLS, TrimCurve};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
@@ -134,6 +135,7 @@ pub const PATCH_ANGLE_TOL_DEG: f64 = 0.05;
 /// A spline error as the patch reports it.
 fn spline_error(e: SplineError) -> KernelError {
     match e {
+        SplineError::Cancelled => KernelError::Stopped("patch: the fill was stopped".into()),
         SplineError::Unsupported(m) => KernelError::Invalid(format!("not supported yet: {m}")),
         other => KernelError::Invalid(format!("cannot fill the loop: {other}")),
     }
@@ -326,6 +328,11 @@ const CORNER_TURN_DEG: f64 = 1.0;
 /// `[body]`: the face is new, each edge the body's own.
 pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol: f64) -> Result<(Body, MatchedFill)> {
     body.require_brep("patch")?;
+    let token = solidcraft_smlib::stop::token();
+    let ops = solidcore_ops::cancel::current();
+    let stopped = || token.as_ref().is_some_and(|t| t.is_cancelled()) || ops.as_ref().is_some_and(|t| t.is_cancelled());
+    let check_stop = || if stopped() { Err(SplineError::Cancelled) } else { Ok(()) };
+    check_stop().map_err(spline_error)?;
     if chain.len() < 2 {
         return Err(KernelError::Invalid("a patch needs a loop of two or more edges".into()));
     }
@@ -334,6 +341,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     let mut sides = Vec::with_capacity(chain.len());
     let mut beside = Vec::with_capacity(chain.len());
     for &(e, forward) in chain {
+        check_stop().map_err(spline_error)?;
         sides.push(Side::new(&record, e, forward)?);
         beside.push(Beside::new(&record, e, forward, Continuity::G2, size)?);
     }
@@ -353,6 +361,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         let [a, z] = edge.interval;
         ts.iter()
             .map(|&t| {
+                check_stop().map_err(|e| e.to_string())?;
                 let p = side.point(t).ok_or("an edge has no point there")?;
                 let across = face.across(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
                 let at_corner = t == 0.0 && corner.get(k).copied().unwrap_or(false);
@@ -361,7 +370,56 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
             .collect()
     };
     let spec = MatchedSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), curvature_tol };
-    let fill = solidcraft_geom::fill_matched::fill_matched(n, &mut stations, &spec).map_err(spline_error)?;
+    let edge_of = |e| record.edges.get(e).ok_or_else(|| KernelError::Failed("patch: edge reference".into()));
+    let plane_faces: std::collections::BTreeSet<_> = chain
+        .iter()
+        .filter_map(|&(e, _)| record.edges.get(e)?.uses.first().map(|u| u.face as usize))
+        .filter(|&f| record.faces.get(f).is_some_and(|f| matches!(f.parameters(), b::Surface::Plane { .. } | b::Surface::PlaneThrough { .. })))
+        .collect();
+    let mut support = Vec::new();
+    if !plane_faces.is_empty() {
+        let mut boundary = Vec::new();
+        for &(e, _) in chain {
+            check_stop().map_err(spline_error)?;
+            let edge = edge_of(e)?;
+            if let Some((_, points)) = restricted_spline(edge.parameters(), edge.interval) {
+                if boundary.len().saturating_add(points.len()) > MAX_TRIM_CONTROLS {
+                    return Err(KernelError::TooLarge("the corner trim exceeds its control budget".into()));
+                }
+                boundary.extend(points);
+            } else {
+                // A curve without an exact projected pcurve cannot form this height field.
+                return Err(KernelError::Invalid("not supported yet: a fitted patch on an edge without an exact pcurve on the fit".into()));
+            }
+        }
+        for f in plane_faces {
+            check_stop().map_err(spline_error)?;
+            if let Some(plane) = body.planar_face(f) {
+                let bound = corner_height::supporting_half_space(plane.origin, plane.normal(), &boundary, spec.tol);
+                support.extend(bound);
+            }
+        }
+    }
+    let mut trim = |chart: &Chart| {
+        let projection = Projection { origin: chart.origin, axes: chart.axes };
+        chain
+            .iter()
+            .map(|&(e, forward)| {
+                check_stop()?;
+                let edge = record.edges.get(e).ok_or_else(|| SplineError::Invalid("patch: edge reference".into()))?;
+                let projected = projection
+                    .pcurve(edge.parameters(), edge.interval)
+                    .ok_or_else(|| SplineError::Unsupported("the corner edge has no exact projected pcurve".into()))?;
+                let (knots, controls) = match projected {
+                    Curve2::Spline { knots, points } => (knots, points.into_iter().map(|[u, v]| [u, v, 1.]).collect()),
+                    Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous),
+                };
+                Ok(TrimCurve { knots, controls, range: edge.interval, forward })
+            })
+            .collect()
+    };
+    let fill = solidcraft_geom::fill_matched::fill_matched_bounded(n, &mut stations, &spec, &support, &mut trim, &stopped).map_err(spline_error)?;
+    check_stop().map_err(spline_error)?;
     let projection = Projection { origin: fill.fill.origin, axes: fill.fill.axes };
     let surface = crate::surfaces::spline_surface(&fill.fill.surface);
     let made = patch_body(body, &record, chain, surface, fill.fill.counter_clockwise, &Pcurves::Projected(&projection), face_tolerance(body))?;
@@ -859,32 +917,13 @@ impl Projection {
     /// traced intersection, whose angle or trace parameter no B-spline in (u, v) reproduces.
     fn pcurve(&self, curve: &b::Curve, [a, z]: [f64; 2]) -> Option<Curve2> {
         let uv = |p: Vec3| [(p - self.origin).dot(self.axes[0]), (p - self.origin).dot(self.axes[1])];
-        let v = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
-        let (degree, knots, ctrl): (usize, Vec<f64>, Vec<HPoint>) = match curve {
-            b::Curve::Line { start, end } => {
-                let (s, e) = (v(start), v(end));
-                let (p, q) = (s + (e - s) * a, s + (e - s) * z);
-                return Some(Curve2::Spline { knots: vec![a, a, z, z], points: vec![uv(p), uv(q)] });
-            }
-            b::Curve::Polyline { points } => {
-                let mut knots = vec![0.0];
-                knots.extend((0..points.len()).map(|i| i as f64));
-                knots.push(points.len().saturating_sub(1) as f64);
-                (1, knots, points.iter().map(|p| HPoint::weighted(v(p), 1.0)).collect())
-            }
-            b::Curve::Spline { knots, points } => {
-                (knots.len().checked_sub(points.len() + 1)?, knots.clone(), points.iter().map(|p| HPoint::weighted(v(p), 1.0)).collect())
-            }
-            b::Curve::RationalSpline { knots, homogeneous } => (
-                knots.len().checked_sub(homogeneous.len() + 1)?,
-                knots.clone(),
-                homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect(),
-            ),
-            b::Curve::Circle { .. } | b::Curve::Ellipse { .. } | b::Curve::SurfaceIntersection { .. } => return None,
-        };
-        // The piece on the edge's own interval (the same points at the same parameters).
-        let domain = [*knots.get(degree)?, *knots.get(knots.len() - degree - 1)?];
-        let (knots, ctrl) = if domain == [a, z] { (knots, ctrl) } else { solidcraft_geom::bspline::segment(degree, &knots, &ctrl, a, z).ok()? };
+        if let b::Curve::Line { start, end } = curve {
+            let s = Vec3::new(start[0], start[1], start[2]);
+            let e = Vec3::new(end[0], end[1], end[2]);
+            let (p, q) = (s + (e - s) * a, s + (e - s) * z);
+            return Some(Curve2::Spline { knots: vec![a, a, z, z], points: vec![uv(p), uv(q)] });
+        }
+        let (knots, ctrl) = restricted_spline(curve, [a, z])?;
         let homogeneous = ctrl
             .iter()
             .map(|h| {
@@ -894,6 +933,37 @@ impl Projection {
             .collect();
         Some(Curve2::RationalSpline { knots, homogeneous })
     }
+}
+
+/// A line or spline restricted to the edge's exact native interval.
+fn restricted_spline(curve: &b::Curve, [a, z]: [f64; 2]) -> Option<(Vec<f64>, Vec<HPoint>)> {
+    let v = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let (degree, knots, ctrl): (usize, Vec<f64>, Vec<HPoint>) = match curve {
+        b::Curve::Line { start, end } => {
+            let (s, e) = (v(start), v(end));
+            let (p, q) = (s + (e - s) * a, s + (e - s) * z);
+            return Some((vec![a, a, z, z], vec![HPoint::weighted(p, 1.), HPoint::weighted(q, 1.)]));
+        }
+        b::Curve::Polyline { points } => {
+            let mut knots = vec![0.0];
+            knots.extend((0..points.len()).map(|i| i as f64));
+            knots.push(points.len().saturating_sub(1) as f64);
+            (1, knots, points.iter().map(|p| HPoint::weighted(v(p), 1.0)).collect())
+        }
+        b::Curve::Spline { knots, points } => {
+            (knots.len().checked_sub(points.len() + 1)?, knots.clone(), points.iter().map(|p| HPoint::weighted(v(p), 1.0)).collect())
+        }
+        b::Curve::RationalSpline { knots, homogeneous } => (
+            knots.len().checked_sub(homogeneous.len() + 1)?,
+            knots.clone(),
+            homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect(),
+        ),
+        b::Curve::Circle { .. } | b::Curve::Ellipse { .. } | b::Curve::SurfaceIntersection { .. } => return None,
+    };
+    // The piece on the edge's own interval (the same points at the same parameters).
+    let domain = [*knots.get(degree)?, *knots.get(knots.len() - degree - 1)?];
+    let (knots, ctrl) = if domain == [a, z] { (knots, ctrl) } else { solidcraft_geom::bspline::segment(degree, &knots, &ctrl, a, z).ok()? };
+    Some((knots, ctrl))
 }
 
 /// The one-face sheet on `surface` bounded by the loop `chain` of `record`'s own edges, run
