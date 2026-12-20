@@ -9,8 +9,7 @@
 //! the frame's depth (tested, not written), so the opaque model hides what lies behind it.
 
 use super::{
-    SEE_THROUGH_BIAS, TriSource, color_layout, depth_bias, depth_compare, face_push, instance_layout, planned_layout, push_options, shared_layout,
-    split_push, tri_layout,
+    SEE_THROUGH_BIAS, TriSource, color_layout, depth_bias, depth_compare, instance_layout, planned_layout, shared_layout, slope_bias, tri_layout,
 };
 
 /// The accumulated colour (premultiplied, weighted) and alpha.
@@ -77,8 +76,10 @@ impl Pipelines {
         format: wgpu::TextureFormat,
         depth: Option<wgpu::TextureFormat>,
         samples: u32,
+        viewport_biases: &slope_bias::RecipesBuilder,
     ) -> Option<Pipelines> {
         let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
+        let biases = slope_bias::RecipesBuilder::default();
         let reversed = super::reversed_depth(depth);
         let samples = samples.max(1);
         let multisample = wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false };
@@ -104,40 +105,33 @@ impl Pipelines {
         let built_buffers = [Some(tri_layout())];
         let evaluated = [Some(planned_layout()), Some(color_layout())];
         let placed = [Some(shared_layout()), Some(instance_layout())];
-        let (depth_stencil, push) = split_push(depth.map(|format| wgpu::DepthStencilState {
+        let depth_stencil = depth.map(|format| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(false),
             depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::LessEqual)),
             stencil: Default::default(),
             bias: depth_bias(reversed, SEE_THROUGH_BIAS),
-        }));
-        let push = face_push(push);
+        });
         let pipeline = |label: &str, source: TriSource| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(source.entry()),
+            biases.create(
+                device,
+                layout,
+                module,
+                samples,
+                slope_bias::Descriptor {
+                    label,
+                    vertex: source.entry(),
+                    fragment: &source.fragment("fs_oit"),
                     buffers: match source {
                         TriSource::Built => &built_buffers[..],
                         TriSource::Planned => &evaluated[..],
                         TriSource::Instanced | TriSource::InstancedFlat => &placed[..],
                     },
-                    compilation_options: push_options(&push),
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                depth_stencil: depth_stencil.clone(),
-                multisample,
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(&source.fragment("fs_oit")),
                     targets: &targets,
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+                    depth: depth_stencil.clone(),
+                    cull: None,
+                },
+            )
         };
         let built = pipeline("sc_oit", TriSource::Built);
         let planned = pipeline("sc_oit_planned", TriSource::Planned);
@@ -203,6 +197,7 @@ impl Pipelines {
             log::info!("see-through surfaces are sorted (no order-independent transparency here: {e})");
             return None;
         }
+        viewport_biases.extend(biases);
         Some(Pipelines { built, planned, instanced, instanced_flat, composite, bgl })
     }
 

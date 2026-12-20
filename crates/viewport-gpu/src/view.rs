@@ -40,6 +40,7 @@ mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
+mod slope_bias;
 #[cfg(not(target_arch = "wasm32"))]
 pub use msaa_check::MsaaCheck;
 
@@ -3720,6 +3721,7 @@ pub struct Renderer {
     /// with nothing to cut away (`fs_solid_whole`: no `discard`, so the GPU may skip what nearer
     /// faces hide).
     tri_whole: [wgpu::RenderPipeline; 4],
+    slope_bias: slope_bias::Variants,
     /// `glass_far`, `glass_near` and `trans` for instanced meshes, smooth and flat.
     glass_far_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
     glass_near_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
@@ -4298,6 +4300,7 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
+        let biases = slope_bias::RecipesBuilder::default();
         let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
         let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
@@ -4428,78 +4431,59 @@ impl Renderer {
                         buf: wgpu::VertexBufferLayout<'static>,
                         ds: Option<wgpu::DepthStencilState>,
                         blend: Option<wgpu::BlendState>| {
-            let (ds, push) = split_push(ds);
-            let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), buffers: &[Some(buf)], compilation_options: push_options(&push) },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                depth_stencil: ds,
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
+            biases.create(
+                device,
+                &layout,
+                &module,
+                t.samples,
+                slope_bias::Descriptor {
+                    label,
+                    vertex: vs,
+                    fragment: fs,
+                    buffers: &[Some(buf)],
                     targets: &[Some(wgpu::ColorTargetState { format: t.format, blend, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+                    depth: ds,
+                    cull: None,
+                },
+            )
         };
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let see_through_depth = || split_push(pushed(wgpu::CompareFunction::LessEqual, false, SEE_THROUGH_BIAS));
+        let see_through_depth = || pushed(wgpu::CompareFunction::LessEqual, false, SEE_THROUGH_BIAS);
         let glass = |label: &str, cull: wgpu::Face| {
-            let (ds, push) = see_through_depth();
-            let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_tri"),
+            biases.create(
+                device,
+                &layout,
+                &module,
+                t.samples,
+                slope_bias::Descriptor {
+                    label,
+                    vertex: "vs_tri",
+                    fragment: "fs_tri",
                     buffers: &[Some(tri_layout())],
-                    compilation_options: push_options(&push),
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: Some(cull), ..Default::default() },
-                depth_stencil: ds,
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_tri"),
                     targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: alpha, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+                    depth: see_through_depth(),
+                    cull: Some(cull),
+                },
+            )
         };
         // See-through instanced meshes: blended, depth tested, not written; `cull` for glass.
         let placed_see_through = [Some(shared_layout()), Some(instance_layout())];
         let see_through = |label: &str, source: TriSource, cull: Option<wgpu::Face>| {
-            let (ds, push) = see_through_depth();
-            let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(source.entry()),
+            biases.create(
+                device,
+                &layout,
+                &module,
+                t.samples,
+                slope_bias::Descriptor {
+                    label,
+                    vertex: source.entry(),
+                    fragment: &source.fragment("fs_tri"),
                     buffers: &placed_see_through,
-                    compilation_options: push_options(&push),
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
-                depth_stencil: ds,
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(&source.fragment("fs_tri")),
                     targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: alpha, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+                    depth: see_through_depth(),
+                    cull,
+                },
+            )
         };
         let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sc_image"),
@@ -4603,38 +4587,29 @@ impl Renderer {
         let placed = [Some(shared_layout()), Some(instance_layout())];
         // `colour`: whether the pipeline writes colour (the cap's depth pass writes none).
         let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
-            let fs = source.fragment(fs);
-            let (ds, push) = split_push(ds);
-            let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&solid_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(source.entry()),
+            biases.create(
+                device,
+                &solid_layout,
+                &module,
+                t.samples,
+                slope_bias::Descriptor {
+                    label,
+                    vertex: source.entry(),
+                    fragment: &source.fragment(fs),
                     buffers: match source {
                         TriSource::Built => &built[..],
                         TriSource::Planned => &evaluated[..],
                         TriSource::Instanced | TriSource::InstancedFlat => &placed[..],
                     },
-                    compilation_options: push_options(&push),
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
-                depth_stencil: ds,
-                multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(&fs),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: t.format,
                         blend: None,
                         write_mask: if colour { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
                     })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+                    depth: ds,
+                    cull,
+                },
+            )
         };
         let solid = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource| {
             solid_writes(label, fs, cull, ds, source, true)
@@ -4755,7 +4730,7 @@ impl Renderer {
                 blit("fs", 1, None),
             )
         };
-        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples);
+        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples, &biases);
         let resets = || (window.reversed_depth().then(|| depth_reset_pipeline(device, window)).flatten(), stencil_set_pipeline(device, t));
         let opaque = || pushed(wgpu::CompareFunction::Less, true, FACE_BIAS);
         // One job per fragment shader, the costly part: wgpu compiles a shader for the first
@@ -4826,32 +4801,24 @@ impl Renderer {
             )
         };
         let pbr = || {
-            let (instanced_depth, push) = split_push(opaque());
-            let push = face_push(push);
             (
                 pipeline("sc_pbr", "vs_pbr", "fs_pbr", pbr_layout(), opaque(), None),
                 pipeline("sc_pbr_palette", "vs_pbr_palette", "fs_pbr", tri_layout(), opaque(), None),
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("sc_pbr_instanced"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("vs_pbr_inst"),
+                biases.create(
+                    device,
+                    &layout,
+                    &module,
+                    t.samples,
+                    slope_bias::Descriptor {
+                        label: "sc_pbr_instanced",
+                        vertex: "vs_pbr_inst",
+                        fragment: "fs_pbr",
                         buffers: &[Some(shared_layout()), Some(instance_layout())],
-                        compilation_options: push_options(&push),
-                    },
-                    primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                    depth_stencil: instanced_depth,
-                    multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some("fs_pbr"),
                         targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                        compilation_options: Default::default(),
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                }),
+                        depth: opaque(),
+                        cull: None,
+                    },
+                ),
             )
         };
         let lines = || {
@@ -4940,29 +4907,21 @@ impl Renderer {
                     immediate_size: 0,
                 });
                 let pipe_with = |label: &str, vs: &str, fs: &str, depth_stencil: Option<wgpu::DepthStencilState>, blend: Option<wgpu::BlendState>| {
-                    let (depth_stencil, push) = split_push(depth_stencil);
-                    let push = face_push(push);
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &module,
-                            entry_point: Some(vs),
+                    biases.create(
+                        device,
+                        &layout,
+                        &module,
+                        t.samples,
+                        slope_bias::Descriptor {
+                            label,
+                            vertex: vs,
+                            fragment: fs,
                             buffers: &[Some(edges::instance_layout())],
-                            compilation_options: push_options(&push),
-                        },
-                        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                        depth_stencil,
-                        multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &module,
-                            entry_point: Some(fs),
                             targets: &[Some(wgpu::ColorTargetState { format: t.format, blend, write_mask: wgpu::ColorWrites::ALL })],
-                            compilation_options: Default::default(),
-                        }),
-                        multiview_mask: None,
-                        cache: None,
-                    })
+                            depth: depth_stencil,
+                            cull: None,
+                        },
+                    )
                 };
                 let pipe = |label: &str, vs: &str, compare: wgpu::CompareFunction| pipe_with(label, vs, "fs_line", depth(compare, false), alpha);
                 edges::Pipelines {
@@ -5090,6 +5049,7 @@ impl Renderer {
                 product: Batches::default(),
                 empty: Batches::default(),
                 preview: Batches::default(),
+                slope_bias: biases.finish(),
             }
         })
     }
@@ -5777,7 +5737,6 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), mv.transform));
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -5824,6 +5783,7 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        let slope_scale = res.slope_bias.prepare(device, cb.size_px, own);
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -5874,7 +5834,10 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
-        queue.write_buffer(&res.uniform, 0, &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth()));
+        queue.write_buffer(&res.uniform, 0, &uniform_bytes_placing(cb, cb.size_px, res.linear_out, reversed, IDENTITY, slope_scale));
+        if let Some(mv) = &cb.moving {
+            queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_placing(cb, cb.size_px, res.linear_out, reversed, mv.transform, slope_scale));
+        }
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
@@ -5938,7 +5901,7 @@ impl Renderer {
         res.clouds.prepare(device, queue, &res.cloud_pipes, &cb.clouds);
         res.pic.ss_ready = own.is_some();
         if let Some(size) = own {
-            res.draw_own_frame(encoder, cb, size, see_through);
+            res.draw_own_frame(encoder, cb, size, see_through, slope_scale);
         }
         res.frames += 1;
         res.build_depth_pyramid(device, queue, encoder, cb);
@@ -5992,7 +5955,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             tally.call();
         }
-        self.draw(frame, pass, Phase::All, &tally);
+        self.draw(frame, pass, Phase::All, &tally, 1.0);
         self.publish(tally.stats());
     }
 
@@ -6076,12 +6039,13 @@ impl Renderer {
 
 impl Renderer {
     /// Draw the frame's scenes into `pass` (its viewport already set), counting what it draws.
-    fn draw(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, phase: Phase, tally: &Tally) {
+    fn draw(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, phase: Phase, tally: &Tally, slope_scale: f32) {
         let res = self;
+        let biased = res.slope_bias.at(slope_scale);
         pass.set_bind_group(0, &res.bind, &[]);
         let tris = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Option<Batch>| {
             if let Some(b) = b {
-                pass.set_pipeline(p);
+                pass.set_pipeline(biased.get(p));
                 for (buffer, count) in &b.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(0..*count, 0..1);
@@ -6091,7 +6055,7 @@ impl Renderer {
         };
         let lines = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Option<Batch>| {
             if let Some(b) = b {
-                pass.set_pipeline(p);
+                pass.set_pipeline(biased.get(p));
                 for (buffer, count) in &b.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(0..6, 0..*count);
@@ -6108,6 +6072,7 @@ impl Renderer {
         };
         // A scene's block triangles of one class, drawn from each block's canonical vertex buffer.
         let blocks_of = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, class: TriClass, b: &Batches| {
+            let p = biased.get(p);
             for key in &b.block_order {
                 let Some(block) = b.blocks.get(key) else { continue };
                 if block.class(class).is_some() {
@@ -6144,6 +6109,7 @@ impl Renderer {
         // `counting`: only closed bodies, for a section's crossing count, fill and cap ([`Cut`]),
         // the see-through ones too: their cut is material, capped and hatched (#20870).
         let planned = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
+            let p = biased.get(p);
             let drawn = |d: &&PlannedDraw| {
                 if counting { d.closed && matches!(d.class, TriClass::Opaque | TriClass::Glass) } else { d.class == TriClass::Opaque }
             };
@@ -6159,6 +6125,7 @@ impl Renderer {
         // Instanced meshes, with the pipeline for smooth and for flat triangles.
         let instanced =
             |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
+                let (smooth, flat) = (biased.get(smooth), biased.get(flat));
                 b.draw_instanced(pass, InstanceLook::Opaque, counting, smooth, flat, tally);
                 if counting {
                     b.draw_instanced(pass, InstanceLook::Glass, true, smooth, flat, tally);
@@ -6220,7 +6187,7 @@ impl Renderer {
                     if closed_only {
                         tris(pass, pick(cut), &m.cut_glass);
                         for block in m.block_order.iter().filter_map(|k| m.blocks.get(k)).filter(|b| b.closed.is_some()) {
-                            pass.set_pipeline(pick(cut));
+                            pass.set_pipeline(biased.get(pick(cut)));
                             block.draw_closed(pass, tally);
                         }
                     } else {
@@ -6234,7 +6201,7 @@ impl Renderer {
                         if closed_only {
                             tris(pass, pick(cut), &mv.cut_glass);
                             for block in mv.block_order.iter().filter_map(|k| mv.blocks.get(k)).filter(|b| b.closed.is_some()) {
-                                pass.set_pipeline(pick(cut));
+                                pass.set_pipeline(biased.get(pick(cut)));
                                 block.draw_closed(pass, tally);
                             }
                         } else {
@@ -6300,7 +6267,8 @@ impl Renderer {
         }
         in_moving(pass, &|pass, mv| tris(pass, &res.pbr, &mv.pbr));
         block_class(pass, &res.pbr_palette, TriClass::Pbr);
-        m.draw_instanced(pass, InstanceLook::Pbr, false, &res.pbr_instanced, &res.pbr_instanced, tally);
+        let pbr_instanced = biased.get(&res.pbr_instanced);
+        m.draw_instanced(pass, InstanceLook::Pbr, false, pbr_instanced, pbr_instanced, tally);
         // Whole-body tints first, so a face or an edge highlighted over the body (in `h.tris`
         // and `h.lines`) keeps its own colour, as it did when the body's triangles were built
         // into the same list before them.
@@ -6471,7 +6439,7 @@ impl Renderer {
             // And the instanced bodies' edges.
             let edge_depth = |pass: &mut wgpu::RenderPass<'static>, b: &Batches| {
                 if let (Some(e), Some(p)) = (&b.edges, &res.edge_pipes) {
-                    e.draw_uncounted(pass, &p.depth);
+                    e.draw_uncounted(pass, biased.get(&p.depth));
                 }
             };
             edge_depth(pass, m);
@@ -6483,7 +6451,7 @@ impl Renderer {
         // See-through instanced meshes (placements back to front) with the rest of their kind.
         let see_through =
             |pass: &mut wgpu::RenderPass<'static>, look: InstanceLook, (smooth, flat): &(wgpu::RenderPipeline, wgpu::RenderPipeline), b: &Batches| {
-                b.draw_instanced(pass, look, false, smooth, flat, tally);
+                b.draw_instanced(pass, look, false, biased.get(smooth), biased.get(flat), tally);
             };
         // The preview has its own palette, including each new body's opacity.
         let preview_glass = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline| {
@@ -6566,10 +6534,16 @@ impl Renderer {
 
     /// Each visible layer's see-through surfaces in the order-independent transparency
     /// targets, with that layer's palette and uniform.
-    fn draw_see_through(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally) {
-        Self::see_through_of(&self.pic.model, scene_bind(&self.pic.model, &self.bind), pass, p, tally);
+    fn draw_see_through(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally, slope_scale: f32) {
+        let biased = self.slope_bias.at(slope_scale);
+        let built = biased.get(&p.built);
+        let planned = biased.get(&p.planned);
+        let smooth = biased.get(&p.instanced);
+        let flat = biased.get(&p.instanced_flat);
+        let pipes = [built, planned, smooth, flat];
+        Self::see_through_of(&self.pic.model, scene_bind(&self.pic.model, &self.bind), pass, pipes, tally);
         if self.pic.moving_on {
-            Self::see_through_of(&self.pic.moving, scene_bind(&self.pic.moving, &self.moving_bind), pass, p, tally);
+            Self::see_through_of(&self.pic.moving, scene_bind(&self.pic.moving, &self.moving_bind), pass, pipes, tally);
         }
         // The live preview's see-through bodies: its glass alone, which is all the sorted path
         // draws of it too, so both paths show the same preview.
@@ -6577,7 +6551,7 @@ impl Renderer {
             && let Some(glass) = &self.preview.glass
         {
             pass.set_bind_group(0, scene_bind(&self.preview, &self.bind), &[]);
-            pass.set_pipeline(&p.built);
+            pass.set_pipeline(built);
             for (buffer, count) in &glass.parts {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
@@ -6587,9 +6561,15 @@ impl Renderer {
     }
 
     /// One scene's see-through surfaces, drawn with `bind` (see [`Renderer::draw_see_through`]).
-    fn see_through_of(m: &Batches, bind: &wgpu::BindGroup, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally) {
+    fn see_through_of(
+        m: &Batches,
+        bind: &wgpu::BindGroup,
+        pass: &mut wgpu::RenderPass<'static>,
+        [built, plan, smooth, flat]: [&wgpu::RenderPipeline; 4],
+        tally: &Tally,
+    ) {
         pass.set_bind_group(0, bind, &[]);
-        pass.set_pipeline(&p.built);
+        pass.set_pipeline(built);
         for batch in [&m.glass, &m.trans].into_iter().flatten() {
             for (buffer, count) in &batch.parts {
                 pass.set_vertex_buffer(0, buffer.slice(..));
@@ -6608,7 +6588,7 @@ impl Renderer {
         // Faded and see-through bodies drawn from their plans.
         let mut planned = m.planned.iter().filter(|d| d.class != TriClass::Opaque).peekable();
         if planned.peek().is_some() {
-            pass.set_pipeline(&p.planned);
+            pass.set_pipeline(plan);
             for d in planned {
                 pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
                 pass.set_vertex_buffer(1, d.colors.slice(..));
@@ -6618,7 +6598,7 @@ impl Renderer {
             }
         }
         for look in [InstanceLook::Pbr, InstanceLook::Faded, InstanceLook::Glass] {
-            m.draw_instanced(pass, look, false, &p.instanced, &p.instanced_flat, tally);
+            m.draw_instanced(pass, look, false, smooth, flat, tally);
         }
     }
 }
@@ -6828,7 +6808,7 @@ impl Renderer {
     /// Draw `cb` into the frame [`Renderer::own_frame`] made, of `size` pixels: the model with its
     /// see-through surfaces (order-independent transparency, where the device takes it), and what
     /// is drawn over them.
-    fn draw_own_frame(&mut self, encoder: &mut wgpu::CommandEncoder, cb: &Frame, size: [u32; 2], see_through: bool) {
+    fn draw_own_frame(&mut self, encoder: &mut wgpu::CommandEncoder, cb: &Frame, size: [u32; 2], see_through: bool, slope_scale: f32) {
         let Some(ss) = &self.pic.ss else { return };
         let depth_format = self.target.depth;
         let stencil = depth_format.is_some_and(|f| f.has_stencil_aspect());
@@ -6864,7 +6844,7 @@ impl Renderer {
             if self.pic.product_highlights {
                 self.draw_product_highlights(&mut first, &tally);
             } else {
-                self.draw(cb, &mut first, Phase::All, &tally);
+                self.draw(cb, &mut first, Phase::All, &tally, slope_scale);
             }
             drop(first);
             self.pic.ss_stats = tally.stats();
@@ -6873,18 +6853,18 @@ impl Renderer {
         {
             let mut first = pass(encoder, true);
             first.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-            self.draw(cb, &mut first, Phase::BeforeSeeThrough, &tally);
+            self.draw(cb, &mut first, Phase::BeforeSeeThrough, &tally, slope_scale);
         }
         let timer = self.timer.as_ref();
         p.accumulate(encoder, t, ss.depth.as_ref(), stencil, timer.and_then(|t| t.writes("sc_oit")), |pass| {
-            self.draw_see_through(cb, pass, p, &tally)
+            self.draw_see_through(cb, pass, p, &tally, slope_scale)
         });
         p.composite(encoder, t, &ss.color, ss.resolve.as_ref(), timer.and_then(|t| t.writes("sc_oit_composite")));
         tally.call();
         {
             let mut over = pass(encoder, false);
             over.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-            self.draw(cb, &mut over, Phase::AfterSeeThrough, &tally);
+            self.draw(cb, &mut over, Phase::AfterSeeThrough, &tally, slope_scale);
         }
         self.pic.ss_stats = tally.stats();
     }
@@ -6894,7 +6874,7 @@ impl Renderer {
     /// and is drawn as usual.
     fn supersample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
         let Some(size) = self.own_frame(device, encoder, cb, see_through) else { return false };
-        self.draw_own_frame(encoder, cb, size, see_through);
+        self.draw_own_frame(encoder, cb, size, see_through, 1.0);
         true
     }
 
@@ -7024,12 +7004,7 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
 
 /// Uniform bytes for a frame.
 pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, IDENTITY)
-}
-
-/// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, model)
+    uniform_bytes_placing(cb, [w, h], linear, reversed, IDENTITY, 1.0)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7038,7 +7013,7 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
+fn uniform_bytes_placing(cb: &Frame, [w, h]: [f32; 2], linear: bool, reversed: bool, model: [[f32; 4]; 4], slope_scale: f32) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7059,7 +7034,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
     v.extend(cb.eye);
     v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
     v.extend(cb.analysis_colors);
-    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE, first_moved]);
+    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_scale, first_moved]);
     v.extend(model.iter().flatten());
     v.extend([cb.hover_tint[0], cb.hover_tint[1], cb.hover_tint[2], 0.0]);
     // The fourth: 1 when every shown body is selected, so the solid shaders take the selection

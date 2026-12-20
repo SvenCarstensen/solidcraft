@@ -51,6 +51,10 @@ fn capturers() -> Vec<(&'static str, &'static Capturer)> {
     vec![("own", own), ("24-bit", fallback)]
 }
 
+fn capturers_and_scales() -> impl Iterator<Item = (&'static str, &'static Capturer, u32)> {
+    capturers().into_iter().flat_map(|(mode, c)| [1, 2].map(|scale| (mode, c, scale)))
+}
+
 fn reversed(c: &Capturer) -> bool {
     solidcraft_viewport_gpu::view::reversed_depth(Some(c.depth_format()))
 }
@@ -194,20 +198,22 @@ fn red_pixels(c: &Capturer, scene: &Scene, cam: &Camera) -> usize {
 /// or not (#6328: the section's marking pass draws the faces unpushed, then pushes them).
 #[test]
 fn an_edge_on_a_face_draws_whole_at_any_angle() {
-    for (mode, c) in capturers() {
+    for (mode, c, scale) in capturers_and_scales() {
         for tilt in [0.0_f64, 60.0, 80.0] {
             let t = tilt.to_radians().tan();
             // Across the sheet, at z = 5: y = 5·tan(tilt).
             let (a, b) = (Vec3::new(-12.0, 5.0 * t, 5.0), Vec3::new(12.0, 5.0 * t, 5.0));
             for radius in [30.0, 17_000.0] {
                 for (fov, section) in [0.0, 0.6].into_iter().flat_map(|fov| [(fov, false), (fov, true)]) {
-                    let (on, cam) = front(sheet(tilt.to_radians()), vec![red_line(a, b, false)], radius, fov, section);
-                    let (top, _) = front(sheet(tilt.to_radians()), vec![red_line(a, b, true)], radius, fov, section);
+                    let (mut on, cam) = front(sheet(tilt.to_radians()), vec![red_line(a, b, false)], radius, fov, section);
+                    let (mut top, _) = front(sheet(tilt.to_radians()), vec![red_line(a, b, true)], radius, fov, section);
+                    on.supersample = Some(scale);
+                    top.supersample = Some(scale);
                     let (shown, all) = (red_pixels(c, &on, &cam), red_pixels(c, &top, &cam));
                     assert!(all > 50, "{mode}: the line itself ({all} px)");
                     assert!(
                         shown * 10 >= all * 9,
-                        "{mode} depth, tilt {tilt}°, radius {radius}, fov {fov}, section {section}: {shown} of {all} px drawn"
+                        "{mode} depth, {scale}×, tilt {tilt}°, radius {radius}, fov {fov}, section {section}: {shown} of {all} px drawn"
                     );
                 }
             }
@@ -286,14 +292,15 @@ fn a_picture_without_a_highlight_shows_none_of_the_one_before() {
 /// design 34 m across.
 #[test]
 fn an_edge_just_behind_a_face_stays_hidden_on_a_large_design() {
-    for (mode, c) in capturers() {
+    for (mode, c, scale) in capturers_and_scales() {
         for radius in [30.0, 17_000.0] {
             for (fov, section) in [0.0, 0.6].into_iter().flat_map(|fov| [(fov, false), (fov, true)]) {
                 // The sheet is at y = 0; the camera looks along +y, so behind is +y.
                 let (a, b) = (Vec3::new(-12.0, 0.5, 5.0), Vec3::new(12.0, 0.5, 5.0));
-                let (scene, cam) = front(sheet(0.0), vec![red_line(a, b, false)], radius, fov, section);
+                let (mut scene, cam) = front(sheet(0.0), vec![red_line(a, b, false)], radius, fov, section);
+                scene.supersample = Some(scale);
                 let n = red_pixels(c, &scene, &cam);
-                assert_eq!(n, 0, "{mode} depth, radius {radius}, fov {fov}, section {section}: the edge behind shows in {n} px");
+                assert_eq!(n, 0, "{mode} depth, {scale}×, radius {radius}, fov {fov}, section {section}: the edge behind shows in {n} px");
             }
         }
     }
@@ -319,7 +326,7 @@ fn an_edge_on_the_cut_face_draws_over_the_cap() {
     let mut s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
     // Cut away the front (y < 15), so the iso camera looks at the cut face at y = 15.
     s.execute("inspect.section", &json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
-    for (mode, c) in capturers() {
+    for (mode, c, scale) in capturers_and_scales() {
         for fov in [0.0, 0.6] {
             let mut cam = view::home_camera(&s).unwrap();
             cam.fov = fov;
@@ -327,12 +334,13 @@ fn an_edge_on_the_cut_face_draws_over_the_cap() {
                 // The session's section (`scene_with_guides` takes its own). The line is 2 µm on
                 // the kept side: exactly on the plane, rounding cuts parts of it away with the rest.
                 let mut sc = view::scene(&s, &cam).unwrap();
+                sc.supersample = Some(scale);
                 sc.lines.push(red_line(Vec3::new(5.0, 15.002, 10.0), Vec3::new(35.0, 15.002, 10.0), on_top));
                 pixels(&c.rgba(&sc, &cam, 300, 220).unwrap()).filter(|p| red(*p)).count()
             };
             let (shown, all) = (count(false), count(true));
             assert!(all > 50, "{mode}: the line itself ({all} px)");
-            assert!(shown * 10 >= all * 9, "{mode} depth, fov {fov}: {shown} of {all} px drawn over the cap");
+            assert!(shown * 10 >= all * 9, "{mode} depth, {scale}×, fov {fov}: {shown} of {all} px drawn over the cap");
         }
     }
 }
@@ -675,7 +683,7 @@ fn shaded_box() -> (Mesh, Vec<(Vec3, Vec3, [Vec3; 2])>) {
 fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
     let (mesh, edges) = shaded_box();
     let (w, h) = (400, 300);
-    for (mode, c) in capturers() {
+    for (mode, c, scale) in capturers_and_scales() {
         for fov in [0.0, 0.6] {
             for yaw in [1.565_f64, 0.35] {
                 let cam = Camera { yaw, distance: 120.0, fov, ..Default::default() };
@@ -692,8 +700,13 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
                         motion_slot: 0,
                     })
                     .collect();
-                let scene =
-                    Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))], lines, radius: 40.0, ..Default::default() };
+                let scene = Scene {
+                    meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))],
+                    lines,
+                    radius: 40.0,
+                    supersample: Some(scale),
+                    ..Default::default()
+                };
                 let hidden = |keep: &dyn Fn(&(Vec3, Vec3, [Vec3; 2])) -> bool| {
                     let mut sc = solidcraft_viewport_gpu::view::GpuScene::default();
                     let col = sc.color([0, 255, 0, 255]);
@@ -705,7 +718,7 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
                 let green = |p: [u8; 4]| p[1] > 150 && p[0] < 120 && p[2] < 120;
                 let (all, back_only, none) = (hidden(&|_| true), hidden(&back), hidden(&|_| false));
                 let doubled = differing(&all, &back_only);
-                assert_eq!(doubled, 0, "{mode} depth, fov {fov}, yaw {yaw}: a visible edge's hidden copy shows in {doubled} px");
+                assert_eq!(doubled, 0, "{mode} depth, {scale}×, fov {fov}, yaw {yaw}: a visible edge's hidden copy shows in {doubled} px");
                 let behind = pixels(&back_only).filter(|p| green(*p)).count();
                 assert!(behind > 100, "{mode} depth, fov {fov}, yaw {yaw}: the back edges show in {behind} px");
                 assert_eq!(pixels(&none).filter(|p| green(*p)).count(), 0);

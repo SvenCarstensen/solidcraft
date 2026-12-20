@@ -468,7 +468,8 @@ fn fs_solid_cut(i: TOut, @builtin(front_facing) front: bool) -> CutOut {
 }
 
 /// A depth the shader writes itself, pushed back like the faces the GPU pushes (`FACE_BIAS`,
-/// which does not apply then): its own slope over `depth.z` pixels and `depth.y` depth steps.
+/// which does not apply then): its own slope over `depth.z` raster pixels and `depth.y` depth steps.
+/// The uniform and the hardware bias count the same number of raster pixels per output pixel.
 fn pushed(z: f32) -> f32 {
     let slope = max(abs(dpdx(z)), abs(dpdy(z)));
     // One step: 2⁻²⁴ in a 24-bit buffer; a float buffer's steps follow the value (2⁻²³ of it).
