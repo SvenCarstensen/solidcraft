@@ -1,0 +1,10 @@
+{
+  "en": { "prefs.preview_reselect_modifier.help": "Hold the selected modifier to hide the live preview temporarily so you can select the original geometry again." },
+  "ar": { "prefs.preview_reselect_modifier.help": "اضغط مطولًا على مفتاح التعديل المحدد لإخفاء المعاينة المباشرة مؤقتًا كي تتمكن من تحديد الشكل الهندسي الأصلي مجددًا." },
+  "de": { "prefs.preview_reselect_modifier.help": "Halten Sie die gewählte Zusatztaste gedrückt, um die Live-Vorschau vorübergehend auszublenden und die ursprüngliche Geometrie erneut auszuwählen." },
+  "he": { "prefs.preview_reselect_modifier.help": "החזיקו את מקש הצירוף שנבחר כדי להסתיר זמנית את התצוגה המקדימה החיה ולבחור שוב את הגאומטריה המקורית." },
+  "ja": { "prefs.preview_reselect_modifier.help": "選択した修飾キーを押している間はライブプレビューが一時的に非表示になり、元のジオメトリを選び直せます。" },
+  "ko": { "prefs.preview_reselect_modifier.help": "선택한 보조 키를 누르고 있으면 실시간 미리보기가 잠시 숨겨져 원래 형상을 다시 선택할 수 있습니다." },
+  "vi": { "prefs.preview_reselect_modifier.help": "Giữ phím bổ trợ đã chọn để tạm ẩn bản xem trước trực tiếp và chọn lại hình học gốc." },
+  "zh": { "prefs.preview_reselect_modifier.help": "按住所选的修饰键可暂时隐藏实时预览，以便重新选择原始几何形状。" }
+}

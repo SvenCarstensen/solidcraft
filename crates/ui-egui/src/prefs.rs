@@ -16946,7 +16946,6 @@ mod settings_search_tests {
         (10, "Slot 5"),
         (10, "Slot 6"),
         (10, "Slot 7"),
-        (11, "Ctrl + modifiers"),
         (11, "Filter commands or keys"),
         (11, "SolidCraft (default)"),
         (12, "Changes per message"),

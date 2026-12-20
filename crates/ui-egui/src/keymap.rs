@@ -918,7 +918,8 @@ fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
                 }
             })
         });
-        crate::scenario::publish_handle("prefs:preview_modifier", combo.inner.rect.center());
+        let combo = combo.inner.backing_on_hover_text(tr!(app, "prefs.preview_reselect_modifier.help"));
+        crate::scenario::publish_handle("prefs:preview_modifier", combo.rect.center());
         let reset =
             ui.add_enabled_ui(binding != PreviewModifier::default(), |ui| ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Small)).inner;
         crate::scenario::publish_handle("prefs:preview_modifier_reset", reset.rect.center());
