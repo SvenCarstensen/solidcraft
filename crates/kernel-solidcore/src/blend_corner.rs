@@ -642,12 +642,17 @@ mod tests {
         // using the reported picks, with and without the open cavity visible in the screenshot.
         let picks = [Vec3::new(-5.0, 87.2, 12.5), Vec3::new(-4.283446394180081, 86.48344639418008, -1.5001085324947512)];
         for (base, want) in [(b.clone(), solid), (crate::shell(&b, &[Vec3::new(15.0, 47.2, 25.0)], 1.0).unwrap(), solid - cavity)] {
-            // Each fillet with its tangent chain, as the Fillet feature asks for it by default
-            // (tangent propagation).
+            // Round just the four bottom edges, one at a time. Propagating along an earlier
+            // round's end arc here would round the vertical edge before the reported pick.
             let mut rounded = base;
             for edge in bottom {
-                rounded = fillet(&rounded, &crate::tangent_chain(&rounded, &[edge]).unwrap(), 2.0).unwrap();
+                rounded = fillet(&rounded, &[edge], 2.0).unwrap();
             }
+            // On the final fillet, the vertical edge alone must reach the same mitre as the
+            // two reported picks with tangent propagation on.
+            let chain = crate::tangent_chain_edges(&rounded, &picks[..1]).unwrap();
+            assert_eq!(chain.len(), 2);
+            assert_eq!(chain, crate::tangent_chain_edges(&rounded, &picks).unwrap());
             for selection in [&picks[..1], &picks[..], &[picks[1], picks[0]][..]] {
                 let result = fillet(&rounded, &crate::tangent_chain(&rounded, selection).unwrap(), 2.0).unwrap();
                 assert!(result.validity().is_empty(), "{:?}", result.validity());
