@@ -1727,7 +1727,7 @@ mod web {
     /// The sample count follows the desktop's rule (`gpu::scene_samples`): the saved choice where
     /// the browser's device draws it, else the supported default. WebGL draws 1x, as desktop
     /// OpenGL does. eframe's web painter has no stencil buffer.
-    fn install_viewport(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState) {
+    fn install_viewport(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context) {
         // The window device's lost flag, for the panels and pictures drawn on it; eframe's web
         // painter draws egui 1x.
         solidcraft_ui_egui::gpu::watch_window(rs, 1);
@@ -1736,6 +1736,15 @@ mod web {
         let supported = solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth);
         let requested = solidcraft_ui_egui::gpu::scene_samples(backend, app.preferences.msaa, &supported);
         let drawn = app.set_wgpu_split(rs, DEPTH_BITS, 0, requested);
+        if let Some(renderer) = rs.renderer.write().callback_resources.get_mut::<solidcraft_viewport_gpu::view::Renderer>() {
+            struct Repaint(egui::Context);
+            impl std::task::Wake for Repaint {
+                fn wake(self: std::sync::Arc<Self>) {
+                    self.0.request_repaint();
+                }
+            }
+            renderer.set_repaint_waker(std::task::Waker::from(std::sync::Arc::new(Repaint(ctx.clone()))));
+        }
         // The scene's counts (with its depth buffer), less those WebGL would draw at 1x.
         app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
@@ -1906,7 +1915,7 @@ mod web {
                             app.load_usage_stats(cc.storage.and_then(|s| s.get_string(&key)).as_deref());
                         }
                         if let Some(rs) = &cc.wgpu_render_state {
-                            install_viewport(&mut app, rs);
+                            install_viewport(&mut app, rs, &cc.egui_ctx);
                         }
                         if launch.open.is_none() && crate::query_flag(&query(), "sample") {
                             if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {

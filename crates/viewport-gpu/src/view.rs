@@ -5783,7 +5783,8 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
-        let slope_scale = res.slope_bias.prepare(device, cb.size_px, own);
+        let slope = res.slope_bias.prepare(device, cb.size_px, own);
+        let slope_scale = slope.scale;
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -5907,7 +5908,11 @@ impl Renderer {
         res.build_depth_pyramid(device, queue, encoder, cb);
         // A picture drawn with occlusion is not cached: an identical frame would reuse it before
         // the cull could draw a placement the previous pyramid hid.
-        res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none() && !used_history).then_some(key);
+        let reusable = res.pic.ss_ready && res.refused_upload.is_none() && !used_history;
+        // A WebGPU pipeline still being checked can become usable while the picture is still.
+        #[cfg(target_arch = "wasm32")]
+        let reusable = reusable && !slope.checking;
+        res.pic.ss_key = reusable.then_some(key);
     }
 
     /// Draw the frame into `pass` within `viewport` (x, y, width, height in physical pixels):
@@ -5962,6 +5967,12 @@ impl Renderer {
     /// What the last frame drew; the handle stays current as later frames are drawn.
     pub fn stats(&self) -> DrawStatsHandle {
         self.stats.clone()
+    }
+
+    /// Ask the host for another frame when WebGPU answers an asynchronous depth pipeline check.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_repaint_waker(&mut self, waker: std::task::Waker) {
+        self.slope_bias.set_repaint(waker);
     }
 
     /// What the model scene's last change uploaded ([`UploadStats`]).
