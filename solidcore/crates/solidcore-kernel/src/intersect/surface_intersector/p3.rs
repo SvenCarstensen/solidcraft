@@ -1867,6 +1867,7 @@ impl SurfaceIntersector<'_> {
         let Some(mut uvs) = self.solve_on_knot(k, surface, line, guesses, tolerance)? else {
             return Ok(None);
         };
+        let solved_uvs = uvs;
         let mut arriving_sides = [(Side::Left, Side::Left); 2];
         let mut departing_sides = arriving_sides;
         for s in surfaces {
@@ -1967,6 +1968,21 @@ impl SurfaceIntersector<'_> {
                 .sum();
             let goes_forward = arriving.crv_deriv().dot(departing.crv_deriv()) > 0.0;
             if crossed_lines != 1 || !goes_forward {
+                return Ok(None);
+            }
+
+            // A second knot at this station needs its own one-sided analysis even when
+            // it is too steep for `settle` or is only touched by the trace.
+            let mut reached_lines = 0;
+            for (s, uv) in surfaces.into_iter().zip(solved_uvs) {
+                let cached = at(&self.trace_knot_lines, s).as_ref();
+                let Some(count) = KnotLines::trace_line_count_at(k, self.surface(s), uv, cached)?
+                else {
+                    return Ok(None);
+                };
+                reached_lines += count;
+            }
+            if reached_lines != 1 {
                 return Ok(None);
             }
         }
@@ -4089,6 +4105,93 @@ mod tests {
     fn a_steep_crease_and_a_self_intersection_keep_their_trace_paths() {
         assert!(trace_across_a_surface_crease(0.5, false).is_none());
         assert!(trace_across_a_surface_crease(0.005, true).is_none());
+    }
+
+    #[test]
+    fn a_shallow_crease_at_a_steep_crease_keeps_the_existing_trace() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        let linear = &[0.0, 0.0, 1.0, 1.0];
+        let crease = &[0.0, 0.0, 0.5, 1.0, 1.0];
+        let ruled = |net: &[Vec<CPoint>], u: &[f64], v: &[f64]| {
+            Surface::from(
+                BSplineSurface::from_data(
+                    net.len() - 1,
+                    net.first().expect("control row").len() - 1,
+                    1,
+                    1,
+                    u.len() - 1,
+                    v.len() - 1,
+                    net,
+                    u,
+                    v,
+                )
+                .expect("surface"),
+            )
+        };
+
+        // The intersection comes along x = y, z = 0 to (1/4, 1/4, 0).
+        // One surface creases by .005 along y = 1/4. The steep crease at x = 1/4
+        // changes either that surface's z slope or the cutter's y slope by .05.
+        for steep_in_support in [false, true] {
+            let (xs, knots): (&[f64], &[f64]) = if steep_in_support {
+                (&[0.0, 0.25, 1.0], crease)
+            } else {
+                (&[0.0, 1.0], linear)
+            };
+            let net: Vec<_> = xs
+                .iter()
+                .map(|&x| {
+                    let rise = if steep_in_support {
+                        0.05 * (x - 0.25).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    [0.0_f64, 0.25, 1.0]
+                        .map(|y| CPoint::new(x, y, rise + 0.005 * (y - 0.25).max(0.0), NOW))
+                        .to_vec()
+                })
+                .collect();
+            let a = ruled(&net, knots, crease);
+
+            let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+            let (b, a_u, b_u) = if steep_in_support {
+                (
+                    plane([0.0, 0.0, -0.5], [diagonal, diagonal, 0.0], [0.0, 0.0, 1.0]),
+                    0.4,
+                    0.2 / diagonal,
+                )
+            } else {
+                let net = [0.0_f64, 0.25, 1.0].map(|x| {
+                    let y = x + 0.05 * (x - 0.25).max(0.0);
+                    [-0.5, 0.5].map(|z| CPoint::new(x, y, z, NOW)).to_vec()
+                });
+                (ruled(&net, crease, linear), 0.2, 0.4)
+            };
+
+            let mut si = intersector(&k, &a, &b);
+            si.this_approx_tol_3d = 1e-5;
+            let mut direction = TsectPnt::new();
+            direction.curve_pv[1] = Vec3::new(1.0, 1.0, 0.0);
+            let mut start = TsectPnt::new();
+            si.compute_point_values(
+                &k,
+                [Point2::new(a_u, 0.4), Point2::new(b_u, 0.5)],
+                &mut start,
+                Some(&direction),
+                None,
+            )
+            .expect("start");
+            let prev = si.alloc_point(start);
+            let next = si.alloc_point(TsectPnt::new());
+            let step = si.compute_next_point(&k, prev, 0.15, next).expect("step");
+            let point = si.point(next).expect("next point").crv_pos();
+            assert!(
+                !step.clipped || point.distance(Vec3::new(0.25, 0.25, 0.0)) > EFF_ZERO,
+                "a single crease station at {point:?}, steep crease in support: {steep_in_support}"
+            );
+        }
     }
 
     fn trace_across_a_surface_crease(

@@ -168,6 +168,8 @@ pub struct KnotLines {
     v: Vec<f64>,
     /// The parameter zero in u and in v.
     zero: [f64; 2],
+    /// Domain used to collect these lines, where an interior station can reuse the list.
+    coverage: Option<Extent2d>,
 }
 
 impl KnotLines {
@@ -178,6 +180,7 @@ impl KnotLines {
             u: Vec::new(),
             v: Vec::new(),
             zero: [0.0; 2],
+            coverage: None,
         }
     }
 
@@ -233,11 +236,71 @@ impl KnotLines {
         }
     }
 
+    /// Number of interior knot lines the station reaches within parameter zero, including
+    /// any that would be filtered out by `settle`. Look on the whole surface so a trimming
+    /// boundary cannot hide an interior knot of the support.
+    pub(crate) fn trace_line_count_at(
+        k: &Kernel,
+        surface: &Surface,
+        uv: Point2,
+        cached: Option<&Self>,
+    ) -> Result<Option<usize>> {
+        if let Some(lines) = cached.filter(|lines| lines.covers_station(uv)) {
+            return Ok(Some(lines.count_near(uv)));
+        }
+        match surface.kind() {
+            SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => {
+                return Ok(Some(0));
+            }
+            SurfaceKind::BSpline(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::ProceduralBlend(_) => {}
+            _ => return Ok(None),
+        }
+        let whole = Extent2d::from_bounds(
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        );
+        Ok(ignored(Self::of_trace(k, surface, &whole))?.map(|lines| lines.count_near(uv)))
+    }
+
+    fn covers_station(&self, uv: Point2) -> bool {
+        let Some(domain) = self.coverage else {
+            return false;
+        };
+        let (lo, hi) = (domain.min(), domain.max());
+        let [u_zero, v_zero] = self.zero;
+        // Collection and station lookup both leave one parameter zero of slack.
+        uv.x - lo.x > 2.0 * u_zero
+            && hi.x - uv.x > 2.0 * u_zero
+            && uv.y - lo.y > 2.0 * v_zero
+            && hi.y - uv.y > 2.0 * v_zero
+    }
+
+    fn count_near(&self, uv: Point2) -> usize {
+        let within_zero = |knots: &[f64], parameter: f64, zero: f64| {
+            let below = knots.partition_point(|&knot| parameter - knot > zero);
+            let through = knots.partition_point(|&knot| knot - parameter <= zero);
+            through.saturating_sub(below)
+        };
+        let [u_zero, v_zero] = self.zero;
+        within_zero(&self.u, uv.x, u_zero) + within_zero(&self.v, uv.y, v_zero)
+    }
+
     /// The lines of the B-spline surface `b` inside `uv_domain`.
     fn of_net(k: Option<&Kernel>, b: &BSplineSurface, uv_domain: &Extent2d) -> Result<Self> {
         const OP: &str = "intersect::surface_drop_lib::knot_lines::KnotLines::of_net";
         let poll = || k.map_or(Ok(()), |kernel| kernel.check_cancelled(OP));
-        let mut lines = Self::none();
+        let mut lines = Self {
+            coverage: Some(*uv_domain),
+            ..Self::none()
+        };
         for (direction, inside) in [
             (SurfParamType::U, uv_domain.u_interval()),
             (SurfParamType::V, uv_domain.v_interval()),
