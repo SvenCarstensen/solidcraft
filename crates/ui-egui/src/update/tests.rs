@@ -2058,9 +2058,18 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
 #[test]
 fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
     let install = scratch();
+    let root = install.0.canonicalize().unwrap();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
     for name in ["solidcraft-cli", "solidcraft"] {
-        std::fs::copy(sleep, install.0.join(name)).unwrap();
+        let program = root.join(name);
+        std::fs::copy(sleep, &program).unwrap();
+        // A copy of Apple's sleep can be killed by macOS at launch. Give the fixture its own local signature.
+        #[cfg(target_os = "macos")]
+        {
+            let signed =
+                std::process::Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "--timestamp=none"]).arg(&program).output().unwrap();
+            assert!(signed.status.success(), "signing {}: {}", program.display(), String::from_utf8_lossy(&signed.stderr));
+        }
     }
     struct Kill(std::process::Child);
     impl Drop for Kill {
@@ -2069,11 +2078,11 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
             let _ = self.0.wait();
         }
     }
-    let mut server = Kill(std::process::Command::new(install.0.join("solidcraft-cli")).arg("600").spawn().unwrap());
-    let window = Kill(std::process::Command::new(install.0.join("solidcraft")).arg("601").spawn().unwrap());
+    let mut server = Kill(std::process::Command::new(root.join("solidcraft-cli")).arg("600").spawn().unwrap());
+    let window = Kill(std::process::Command::new(root.join("solidcraft")).arg("601").spawn().unwrap());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let found = loop {
-        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0);
+        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &root);
         if found.len() >= 2 || std::time::Instant::now() > deadline {
             break found;
         }
@@ -2082,6 +2091,7 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let role = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.role);
     assert_eq!(role(server.0.id()), Some(others::Role::Background), "{found:?}");
     assert_eq!(role(window.0.id()), Some(others::Role::Window), "{found:?}");
+    assert_eq!(found.len(), 2, "only the test's own children can be signalled: {found:?}");
     let left = others::close(&found, false, &others::system());
     assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![window.0.id()]);
     let status = server.0.wait().unwrap();
