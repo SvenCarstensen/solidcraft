@@ -111,6 +111,7 @@ mod attempt_features;
 mod bore_cone;
 mod carry_on;
 mod exact_round;
+mod knife_end;
 mod past_opening;
 mod resize;
 mod rim_cone;
@@ -121,6 +122,7 @@ pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
 };
+pub use knife_end::knife_end_consumes;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
@@ -3542,6 +3544,13 @@ fn blend_impl_in(
             each: &each,
             edge_turns,
         };
+        if edges.len() == 2 {
+            if let Some(made) = crate::attempts::run_opt("ops.blend.knife_end", || {
+                knife_end::rounds(body, asked, options)
+            })? {
+                return Ok(made);
+            }
+        }
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
             touching_faces_first(body, asked, options)
         })? {
@@ -4922,6 +4931,17 @@ fn in_turns(
     turned: Turned<'_>,
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>, u64)>> {
+    build_turns(body, turned, sequence, false)
+}
+
+/// The same tagged construction, also propagating each turn's refusal when the caller has
+/// already proved this is the construction required by the input geometry.
+fn build_turns(
+    body: &Body,
+    turned: Turned<'_>,
+    sequence: &[usize],
+    require_turns: bool,
+) -> Result<Option<(Body, Vec<usize>, u64)>> {
     let Turned {
         places,
         turn_of,
@@ -5083,6 +5103,7 @@ fn in_turns(
         let made = match turn {
             Ok(made) => made,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e) if require_turns => return Err(e),
             Err(_) => return Ok(None),
         };
         with_body("blend_in_turns", &out, |_, b| {

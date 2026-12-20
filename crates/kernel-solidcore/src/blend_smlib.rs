@@ -382,6 +382,16 @@ mod imp {
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
+        if matches!(turn, crate::FilletTurn::Mitre | crate::FilletTurn::Auto)
+            && let Some(seed) = crate::blend_corner::knife_end_seed(body, &picked.edges, sizes)?
+            && let (Some(point), Some(size)) = (edges.get(seed), sizes.get(seed))
+        {
+            // The intersection is consumed as part of this round, just as a picked mitre
+            // seam is consumed in a corner. Only the original edge can be dropped on its own.
+            let (out, dropped) = blend_dropping(body, what, kind, std::slice::from_ref(point), std::slice::from_ref(size))?;
+            let gone = dropped.first().copied().unwrap_or(false);
+            return Ok((out, (0..edges.len()).map(|i| i == seed && gone).collect()));
+        }
         let fillet_turn = turn;
         let turn = smlib_turn(fillet_turn);
         let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {

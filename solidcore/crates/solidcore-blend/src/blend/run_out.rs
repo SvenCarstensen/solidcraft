@@ -253,6 +253,16 @@ impl RunOut {
 /// # Errors
 /// Those of the topology walks and of a face's tight bounding box.
 pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
+    slab_is_prism_with_check(k, b, s, || Ok(()))
+}
+
+/// The same slab proof, with a work check around the measurements of each face.
+pub(super) fn slab_is_prism_with_check(
+    k: &Kernel,
+    b: &Brep,
+    s: &BackingSlab,
+    check: impl Fn() -> Result<()>,
+) -> Result<bool> {
     let normal = s.x.cross(s.y);
     let caps = s.levels.map(|level| s.origin + normal * level);
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
@@ -262,7 +272,10 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
         return Ok(false);
     }
     for &f in faces {
-        if crate::prism::measure::face_straying(k, b, f, normal).is_some_and(|x| x <= approx) {
+        check()?;
+        let straying = crate::prism::measure::face_straying(k, b, f, normal);
+        check()?;
+        if straying.is_some_and(|x| x <= approx) {
             continue;
         }
         // a cap: a plane square to the normal over its size, every vertex at the one level

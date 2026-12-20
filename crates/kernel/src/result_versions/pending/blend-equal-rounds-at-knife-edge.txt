@@ -1,0 +1,1 @@
+blend: equal convex rounds on a planar and a cylindrical wall can trim one another at their knife edge, including a later round whose band takes the earlier round's intersection whole

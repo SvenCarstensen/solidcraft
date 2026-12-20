@@ -251,7 +251,12 @@ pub fn chain_continuation(
 /// Trimmed rational B-spline control polygon of `e` over its edge interval, returned only when
 /// every weight is strictly positive so the convex-hull property certifies that every point of
 /// `e` lies in `conv(pts)`.
-fn edge_control_polygon(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<Option<Vec<Point3>>> {
+pub(super) fn edge_control_polygon(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<Vec<Point3>>> {
     let Some(mut curve) = edge::curve(b, e)?.cloned() else {
         return Ok(None);
     };

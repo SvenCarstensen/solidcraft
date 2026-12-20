@@ -257,6 +257,83 @@ fn one_then_the_other(first: Vec3, then: Vec3) {
     assert!((v - together).abs() < 5e-3, "{first:?} then {then:?}: {v} vs together {together} ({picks:?})");
 }
 
+/// A standalone end arc with an open equal-radius offset is still refused. The
+/// tangential chain consumes that arc only at the previous round's own radius.
+#[test]
+fn the_knife_edge_consumes_the_end_curve_with_its_arriving_round() {
+    let base = arc_part();
+    for (first, next) in [(arc_top(), BACK), (BACK, arc_top())] {
+        let step = crate::fillet(&base, &[first], 2.0).unwrap();
+        let chain = crate::tangent_chain(&step, &[next]).unwrap();
+        let indices = crate::blend_edges(&step, &chain).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert!(matches!(crate::fillet(&step, &chain[1..], 2.0), Err(crate::KernelError::TooLarge(_))));
+        assert_eq!(crate::blend_corner::knife_end_seed(&step, &indices, &[1.9, 1.9]).unwrap(), None);
+        let after = crate::fillet(&step, &chain, 2.0).unwrap();
+        let h = after.history().unwrap();
+        h.check_counts((after.face_count(), after.edge_count()), &[(step.face_count(), step.edge_count())]).unwrap();
+        let incoming = crate::history::FaceOrigin::Edge { operand: 0, edge: indices[0] };
+        let consumed = crate::history::EdgeOrigin::Edge { operand: 0, edge: indices[1] };
+        assert!(h.faces.iter().any(|f| f.origins.contains(&incoming)));
+        assert!(h.edges.iter().all(|e| !e.origins.contains(&consumed)));
+    }
+}
+
+/// A different face inside the overlap, or too little depth behind the cap, leaves this
+/// construction unproved. Each case still takes the ordinary blend's refusal.
+#[test]
+fn knife_edge_rounds_refuse_an_obstructed_or_shallow_band() {
+    let body = arc_part();
+    let cut = crate::box_solid(Vec3::new(CX - 8.1, -0.8, -1.0), Vec3::new(CX - 7.9, -0.5, 11.0)).unwrap();
+    let perforated = crate::boolean(&body, &cut, crate::BoolOp::Cut).unwrap().unwrap();
+    for (part, radius) in [(&perforated, 2.0), (&body, 12.0)] {
+        assert!(matches!(crate::fillet(part, &[arc_top(), BACK], radius), Err(crate::KernelError::Invalid(_))));
+    }
+}
+
+/// The extra measurements preserve explicit cancellation and the configured fuel budget.
+#[test]
+fn the_knife_edge_proof_returns_its_stop() {
+    use solidcore_ops::{Error, cancel::CancelToken, fuel::Fuel};
+
+    let base = arc_part();
+    let step = crate::fillet(&base, &[arc_top()], 2.0).unwrap();
+    let chain = crate::tangent_chain(&step, &[BACK]).unwrap();
+    let original = base.ops_body().unwrap();
+    let current = step.ops_body().unwrap();
+    let original_edges = crate::blend_edges(&base, &[arc_top(), BACK]).unwrap().try_into().unwrap();
+    let current_edges = crate::blend_edges(&step, &chain).unwrap().try_into().unwrap();
+    let proves =
+        || solidcore_ops::blend::knife_end_consumes((&original.0, &original.1, original_edges), (&current.0, &current.1, current_edges), 2.0);
+    assert!(matches!(solidcore_ops::fuel::within(Fuel::Limit(15), proves), Err(Error::OutOfFuel { .. })));
+    let stop = CancelToken::after_polls(12);
+    assert_eq!(solidcore_ops::cancel::within(&stop, proves), Err(Error::Cancelled));
+    assert!(proves().unwrap());
+}
+
+/// The knife end is geometric: both cuts use the same local planes, including when
+/// the cap and the cylindrical wall are oblique to all three model axes.
+#[test]
+fn a_moved_knife_edge_round_has_the_same_end_in_both_forms() {
+    let base = arc_part();
+    let axis = Vec3::new(1.0, 2.0, -0.5).normalized().unwrap();
+    let angle = 0.613_f64;
+    let shift = Vec3::new(6.0, -18.0, 7.0);
+    let moved = crate::transform(&base, shift, Vec3::ZERO, axis, angle).unwrap();
+    let pick = |p: Vec3| p * angle.det_cos() + axis.cross(p) * angle.det_sin() + axis * (axis.dot(p) * (1.0 - angle.det_cos())) + shift;
+    let [a, b] = [pick(arc_top()), pick(BACK)];
+    let both = crate::fillet(&moved, &[a, b], 2.0).unwrap();
+    let h = both.history().unwrap();
+    h.check_counts((both.face_count(), both.edge_count()), &[(moved.face_count(), moved.edge_count())]).unwrap();
+    for edge in crate::blend_edges(&moved, &[a, b]).unwrap() {
+        let origin = crate::history::FaceOrigin::Edge { operand: 0, edge };
+        assert!(h.faces.iter().any(|f| f.origins.contains(&origin)));
+    }
+    let first = crate::fillet(&moved, &[a], 2.0).unwrap();
+    let after = crate::fillet(&first, &crate::tangent_chain(&first, &[b]).unwrap(), 2.0).unwrap();
+    assert!((volume(&both) - volume(&after)).abs() < 5e-3);
+}
+
 /// Edges rounded together come out the same in any order: a round made first doesn't carry the
 /// next one on along its arc into edges nobody selected.
 #[test]

@@ -223,6 +223,44 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
     }
 }
 
+/// Which pick is the surviving original rim edge at an earlier round's knife end.
+/// The other pick is that round's intersection with the wall, and solidcore proves the
+/// incoming round consumes the entire intersection. It needs no separate section solver.
+pub(crate) fn knife_end_seed(body: &Body, picked: &[usize], sizes: &[f64]) -> Result<Option<usize>> {
+    let (&[a, z], &[r0, r1]) = (picked, sizes) else { return Ok(None) };
+    let Some(prior) = body.rounds.as_deref() else { return Ok(None) };
+    let [(old, radius)] = prior.edges.as_slice() else { return Ok(None) };
+    if r0.to_bits() != r1.to_bits() || r0.to_bits() != radius.to_bits() {
+        return Ok(None);
+    }
+    let Some(h) = body.history().filter(|h| h.operands == 1) else { return Ok(None) };
+    for (i, incoming, continued) in [(0, a, z), (1, z, a)] {
+        let Some(new) = edge_origin(h, incoming) else { continue };
+        let Some(arc) = h.edges.get(continued) else { continue };
+        if !matches!(arc.origins.as_slice(), [EdgeOrigin::Meet { .. }]) {
+            continue;
+        }
+        let [f, g] = arc.faces.as_slice() else { continue };
+        let (Some(f), Some(g)) = (h.faces.get(*f), h.faces.get(*g)) else { continue };
+        let old_round = |f: &FaceProv| f.change == Change::Generated && f.origins.as_slice() == [FaceOrigin::Edge { operand: 0, edge: *old }];
+        let earlier_wall = |f: &FaceProv| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, .. }]);
+        if !(old_round(f) && earlier_wall(g) || old_round(g) && earlier_wall(f)) {
+            continue;
+        }
+        return crate::guard("checking a round at a knife edge", || {
+            let why = || KernelError::Invalid("a knife edge needs a B-rep".into());
+            let base_form = prior.before.ops_body_result("checking the original knife edge", why)?;
+            let form = body.ops_body_result("checking the round's end", why)?;
+            let consumes = crate::watch::under_stop(|| {
+                solidcore_ops::blend::knife_end_consumes((&base_form.0, &base_form.1, [*old, new]), (&form.0, &form.1, [incoming, continued]), r0)
+            })
+            .map_err(|e| crate::body::ops_failure("checking a round at a knife edge", e))?;
+            Ok(consumes.then_some(i))
+        });
+    }
+    Ok(None)
+}
+
 /// The later rounds of `picked` (the body's edges, `sizes` their radii, as the blend resolved
 /// them) when one of them reaches a corner where rounds that made the body meet: the blend to
 /// make in their place, and the new edges (in the body's edge order, with their radii) the
